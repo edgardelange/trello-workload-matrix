@@ -209,9 +209,14 @@ Safety:
   - **Esc**: undo the current cell.
 - Totals per person, per stage, internal, external and overall are calculated
   automatically. While cells are still empty, the card is **incomplete**: empty
-  cells are highlighted and totals show as **≥ known hours**. Use
-  *Lege cellen → n.v.t.* (with confirmation), or the ∅ button per row, to mark
-  the remaining cells as not applicable.
+  cells are highlighted and totals show as **≥ known hours**.
+- Two small buttons below the matrix fill **only the empty cells** in one
+  click. They are saved immediately:
+  - *Lege cellen → 0*: no work remains.
+  - *Lege cellen → n.v.t.*: not applicable.
+
+  Numbers, explicit zeros and n.v.t. are never overwritten. The ∅ button in a
+  row marks just that person's empty cells as n.v.t.
 - Changes are saved when you leave the matrix, after a short pause, or when
   the card is closed. The status line shows *Opslaan… / Opgeslagen*, any
   error, and conflicts with other users' changes.

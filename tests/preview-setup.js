@@ -49,6 +49,9 @@
   t.rawSet(c6, M.CARD_KEY, { v: 1, e: { p1: row([0, 0, 0, 0, 0]), p2: row([0, 0, 0, 0, 0]), p3: row([0, 0, 0, 0, 0]), p4: row([0, 0, 0, 0, 0]) } });
   t.rawSet(c7, M.CARD_KEY, { v: 1, e: { p1: row(['na', 2, 1, 'na', 'na']), p2: row(['na', 'na', 'na', 'na', 'na']), p3: row(['na', 'na', 'na', 'na', 'na']), p4: row(['na', 'na', 'na', 40, 'na']) } });
 
+  // ?data=<json>: replace the stored data of the current card (used by the UI tests to "reopen" a card).
+  if (q.get('data')) t.rawSet('card', M.CARD_KEY, JSON.parse(q.get('data')));
+
   window.TrelloPowerUp = { iframe: function () { return t; } };
   window.mockTrello = t;
 })();

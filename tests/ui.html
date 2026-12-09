@@ -22,7 +22,104 @@
     function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
     var f = document.getElementById('f');
 
-    f.addEventListener('load', function () {
+    /* Load a page in the test frame; resolves with its window once the matrix has rendered. */
+    function loadFrame(src) {
+      return new Promise(function (resolve) {
+        f.addEventListener('load', function onload() {
+          f.removeEventListener('load', onload);
+          wait(400).then(function () { resolve(f.contentWindow); });
+        });
+        f.src = src;
+      });
+    }
+
+    function fillButton(d, re) {
+      return Array.prototype.filter.call(d.querySelectorAll('.wm-fill-actions button'), function (b) { return re.test(b.textContent); })[0];
+    }
+
+    /*
+     * "Lege cellen → 0" and "Lege cellen → n.v.t." on the fictional card
+     * "Topic B": Edgar 1/6/1,5 + 2 empty, Marcel complete incl. an explicit 0,
+     * Kevin all empty, Extern 24 in Productie + 4 empty, and an allocation.
+     */
+    function fillTests() {
+      var before, savedZero, savedNa;
+      return loadFrame('preview-section.html?card=2').then(function (w) {
+        var d = w.document, t = w.mockTrello, M = w.WM.model, B = w.WM.board;
+        before = t.rawGet('card', M.CARD_KEY);
+        var zeroBtn = fillButton(d, /→ 0$/), naBtn = fillButton(d, /→ n\.v\.t\.$/);
+        check('[0] both fill buttons are shown on an incomplete card', !!zeroBtn && !!naBtn);
+        check('[0] buttons are small (wm-btn-mini)', zeroBtn && zeroBtn.classList.contains('wm-btn-mini') && naBtn.classList.contains('wm-btn-mini'));
+        zeroBtn.focus();
+        zeroBtn.click();
+        // immediately: matrix and totals updated (before the save completes)
+        var cells = d.querySelectorAll('input.wm-num');
+        var empty = Array.prototype.filter.call(cells, function (c) { return c.value === ''; }).length;
+        check('[0] one click fills every empty cell immediately', empty === 0, empty + ' still empty');
+        check('[0] totals recalculated: no "≥" any more', d.querySelector('.wm-grand').textContent === '74,5', d.querySelector('.wm-grand').textContent);
+        check('[0] incomplete warning gone', !/zonder schatting/.test(d.body.textContent));
+        check('[0] buttons hidden when nothing is empty', !d.querySelector('.wm-fill-actions'));
+        return wait(800).then(function () {
+          var s = savedZero = t.rawGet('card', M.CARD_KEY);
+          check('[0] saved to Trello', s.e.p3 && s.e.p3.s5 === 0 && s.e.p3.s9 === 0, JSON.stringify(s.e.p3));
+          check('[0] existing values untouched', s.e.p1.s5 === 1 && s.e.p1.s6 === 6 && s.e.p1.s7 === 1.5 && s.e.p4.s8 === 24);
+          check('[0] empty cells of partly filled rows filled', s.e.p1.s8 === 0 && s.e.p1.s9 === 0 && s.e.p4.s5 === 0);
+          check('[0] explicit zero and full row unchanged', JSON.stringify(s.e.p2) === JSON.stringify(before.e.p2));
+          check('[0] allocations untouched', JSON.stringify(s.a) === JSON.stringify(before.a));
+          check('[0] status line says saved', /Opgeslagen/.test(d.getElementById('wm-status').textContent), d.getElementById('wm-status').textContent);
+          var cfg = M.normalizeConfig(t.rawGet('board', M.CONFIG_KEY));
+          check('[0] badge: complete, 74,5 h', JSON.stringify(M.badge(cfg, M.normalizeCard(s))) === JSON.stringify({ kind: 'complete', hours: 74.5 }));
+          var rec = B.cardRecord(cfg, { id: 'x', name: 'Topic B', labels: [], members: [] }, s, {});
+          var agg = B.aggregate(cfg, [rec], {});
+          check('[0] board views: card no longer incomplete', agg.incomplete.length === 0 && agg.total === 74.5);
+          // the allocation for Marcel (42 h) is still consistent with the estimate
+          check('[0] planning: Kevin now has 0 remaining, nothing unallocated', B.allocState(cfg, rec, 'p3').status === 'none');
+        });
+      }).then(function () {
+        // reopen the card with exactly what was saved
+        return loadFrame('preview-section.html?card=2&data=' + encodeURIComponent(JSON.stringify(savedZero)));
+      }).then(function (w) {
+        var d = w.document;
+        var vals = Array.prototype.map.call(d.querySelectorAll('input.wm-num'), function (c) { return c.value; });
+        check('[0] persisted after reopening the card', vals.indexOf('') < 0 && vals[13] === '0' && vals[0] === '1', vals.join('|'));
+        return loadFrame('preview-section.html?card=2');
+      }).then(function (w) {
+        var d = w.document, t = w.mockTrello, M = w.WM.model;
+        var naBtn = fillButton(d, /→ n\.v\.t\.$/);
+        naBtn.focus();
+        naBtn.click();
+        var kevin = Array.prototype.map.call(d.querySelectorAll('[data-p="p3"]'), function (c) { return c.value; });
+        check('[n.v.t.] one click updates the matrix immediately (bug fixed)', kevin.every(function (v) { return v === 'n.v.t.'; }), kevin.join('|'));
+        check('[n.v.t.] completeness recalculated', !/zonder schatting/.test(d.body.textContent) && d.querySelector('.wm-grand').textContent === '74,5');
+        return wait(800).then(function () {
+          var s = savedNa = t.rawGet('card', M.CARD_KEY);
+          check('[n.v.t.] saved to Trello', s.e.p3 && Object.keys(s.e.p3).length === 5 && s.e.p3.s5 === 'na', JSON.stringify(s.e.p3));
+          check('[n.v.t.] explicit zero preserved', s.e.p2.s5 === 0);
+          check('[n.v.t.] numbers preserved', s.e.p1.s7 === 1.5 && s.e.p4.s8 === 24 && s.e.p2.s8 === 30);
+          check('[n.v.t.] empty cells of partly filled rows marked', s.e.p1.s8 === 'na' && s.e.p4.s5 === 'na');
+          var cfg = M.normalizeConfig(t.rawGet('board', M.CONFIG_KEY));
+          check('[n.v.t.] status complete', M.summarize(cfg, M.normalizeCard(s)).status === 'complete');
+        });
+      }).then(function () {
+        return loadFrame('preview-section.html?card=2&data=' + encodeURIComponent(JSON.stringify(savedNa)));
+      }).then(function (w) {
+        var d = w.document;
+        var kevin = Array.prototype.map.call(d.querySelectorAll('[data-p="p3"]'), function (c) { return c.value; });
+        check('[n.v.t.] persisted after reopening the card', kevin.join() === 'n.v.t.,n.v.t.,n.v.t.,n.v.t.,n.v.t.', kevin.join('|'));
+        check('[n.v.t.] zero still shown as 0 after reopening', d.querySelector('[data-p="p2"][data-s="s5"]').value === '0');
+        // a card without any estimate: both buttons available; read-only users see none
+        return loadFrame('preview-section.html?card=4');
+      }).then(function (w) {
+        var d = w.document;
+        check('card without estimate offers both buttons', !!fillButton(d, /→ 0$/) && !!fillButton(d, /→ n\.v\.t\.$/));
+        return loadFrame('preview-section.html?card=2&readonly=1');
+      }).then(function (w) {
+        check('read-only users get no fill buttons', !w.document.querySelector('.wm-fill-actions'));
+      });
+    }
+
+    f.addEventListener('load', function first() {
+      f.removeEventListener('load', first);
       var w = f.contentWindow, d = w.document;
       var t = w.mockTrello, M = w.WM.model;
       function cell(r, c) { return d.querySelector('[data-pos="' + r + ':' + c + '"]'); }
@@ -103,7 +200,7 @@
       }).then(function () {
         check('concurrent change is not overwritten', stored().e.p1.s6 === 9);
         check('conflict is reported', /door iemand anders gewijzigd/.test(d.getElementById('wm-status').textContent), d.getElementById('wm-status').textContent);
-      }).catch(function (e) {
+      }).then(fillTests).catch(function (e) {
         check('no exception', false, String(e && e.stack || e));
       }).then(function () {
         var failed = results.filter(function (r) { return !r.ok; });

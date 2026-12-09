@@ -33,8 +33,7 @@
     config: null, stored: null, card: null, canWrite: false,
     pending: [], inflight: [], timer: null,
     status: { kind: '', text: '' },
-    invalid: {},        // focus-key -> error code
-    confirmFill: false
+    invalid: {}         // focus-key -> error code
   };
 
   function dec() { return i18n.current === 'en' ? '.' : ','; }
@@ -285,6 +284,40 @@
     return h('div', { class: 'wm-table-wrap', 'data-keep-scroll': 'matrix' }, table);
   }
 
+  /*
+   * Fill every empty cell with 0 or 'na'. Acts immediately – there is no
+   * two-step confirmation, because only empty cells change (numbers, explicit
+   * zeros and n.v.t. are never overwritten). The edits are queued like typed
+   * edits (so they survive an iframe reload) and written right away.
+   *
+   * Earlier bug: a two-click confirmation re-rendered on the first click,
+   * which removed the focused button; the resulting blur event cancelled the
+   * confirmation, so the second click never happened and nothing was saved.
+   */
+  function fillEmpty(cfg, value) {
+    var ops = M.fillEmptyOps(cfg, state.card, null, value);
+    if (!ops.length) return;
+    ops.forEach(function (op) {
+      delete state.invalid[cellKey(op.p, op.s)];
+      queue(op);
+    });
+    render();
+    flush();
+    if (state.inflight.length) {
+      setStatus('saving', tr(value === 0 ? 'fill.doneZero' : 'fill.doneNa', { count: ops.length }));
+    }
+  }
+
+  function fillButton(cfg, value, label, help) {
+    return h('button', {
+      type: 'button',
+      class: 'wm-btn wm-btn-mini',
+      title: help,
+      'data-focus-key': 'fill-' + value,
+      onclick: function () { fillEmpty(cfg, value); }
+    }, label);
+  }
+
   function renderSummary(cfg, card, sum) {
     var parts = [];
     if (sum.status === 'none') {
@@ -299,20 +332,12 @@
     }
     if (sum.status === 'incomplete') {
       parts.push(h('span', { class: 'wm-warn-chip', title: tr('summary.incompleteHelp') }, '⚠ ' + tr('summary.missing', { count: sum.missing })));
-      if (state.canWrite) {
-        parts.push(h('button', {
-          type: 'button',
-          class: 'wm-btn wm-btn-small' + (state.confirmFill ? ' wm-btn-confirm' : ''),
-          onclick: function () {
-            if (!state.confirmFill) { state.confirmFill = true; render(); return; }
-            state.confirmFill = false;
-            M.fillEmptyOps(cfg, state.card).forEach(queue);
-            render();
-            scheduleFlush(LEAVE_SAVE);
-          },
-          onblur: function () { if (state.confirmFill) { state.confirmFill = false; render(); } }
-        }, state.confirmFill ? tr('fill.confirm', { count: sum.missing }) : tr('fill.all')));
-      }
+    }
+    if (state.canWrite && sum.missing) {
+      parts.push(h('span', { class: 'wm-fill-actions', role: 'group', 'aria-label': tr('fill.group') }, [
+        fillButton(cfg, 0, tr('fill.zero'), tr('fill.zeroHelp')),
+        fillButton(cfg, M.NA, tr('fill.all'), tr('fill.allHelp'))
+      ]));
     }
     var orph = M.orphans(cfg, card);
     var notes = [];

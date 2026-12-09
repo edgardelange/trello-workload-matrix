@@ -176,6 +176,42 @@
     eq(M.fillEmptyOps(cfg, c).length, 15);
   });
 
+  test('fill empty cells with 0 keeps numbers, explicit zeros and n/a', function () {
+    var cfg = cfg0();
+    var c = card({ p1: { s5: 2, s6: 0, s7: 'na' }, p4: { s8: 24 } });
+    var ops = M.fillEmptyOps(cfg, c, null, 0);
+    eq(ops.length, 16, '20 cells - 4 filled');
+    ok(ops.every(function (op) { return op.v === 0 && op.o === null; }), 'zero, with "was empty" as seen value');
+    c = ops.reduce(M.applyOp, c);
+    eq(c.e.p1, { s5: 2, s6: 0, s7: 'na', s8: 0, s9: 0 });
+    eq(c.e.p4.s8, 24);
+    eq(c.e.p3, { s5: 0, s6: 0, s7: 0, s8: 0, s9: 0 });
+    var s = M.summarize(cfg, c);
+    eq([s.status, s.total, s.missing], ['complete', 26, 0]);
+    eq(M.badge(cfg, c), { kind: 'complete', hours: 26 });
+    eq(M.fillEmptyOps(cfg, c, null, 0), [], 'nothing left to fill');
+  });
+
+  test('fill empty cells with 0 on an empty card gives a zero badge', function () {
+    var cfg = cfg0();
+    var c = M.fillEmptyOps(cfg, M.emptyCard(), null, 0).reduce(M.applyOp, M.emptyCard());
+    eq(M.badge(cfg, c).kind, 'zero');
+    eq(M.fillEmptyOps(cfg, M.emptyCard(), null, 'na').length, 20, 'n/a fill on an empty card');
+  });
+
+  test('fill does not overwrite a cell someone else filled in the meantime', function () {
+    var t = new MockTrello();
+    var cfg = cfg0();
+    var seen = card({ p1: { s5: 2 } });
+    var ops = M.fillEmptyOps(cfg, seen, null, 0);
+    t.rawSet('card', M.CARD_KEY, { v: 1, e: { p1: { s5: 2, s6: 7 } } });   // other user typed 7
+    return S.commitCardOps(t, ops).then(function (res) {
+      eq(res.conflicts.length, 1);
+      eq(t.rawGet('card', M.CARD_KEY).e.p1.s6, 7);
+      eq(t.rawGet('card', M.CARD_KEY).e.p1.s7, 0);
+    });
+  });
+
   test('normalizeCard rejects junk and prototype keys', function () {
     var c = M.normalizeCard(JSON.parse('{"v":1,"e":{"__proto__":{"s5":1},"p1":{"s5":-1,"s6":"x","s7":2,"constructor":3}},"a":{"v":1,"p":{"p1":{"h":{"f10":-2,"f11":1},"b":"x"}}}}'));
     eq(Object.keys(c.e), ['p1']);

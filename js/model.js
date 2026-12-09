@@ -477,12 +477,19 @@
   }
 
   /* Ops that set every empty cell of a person (or of the whole card) to 'na'. */
-  function fillEmptyOps(cfg, card, pid) {
+  /*
+   * Ops that set every EMPTY cell of a person (or of the whole card when pid
+   * is falsy) to value: 'na' (default) or 0. Cells with a number – including
+   * an explicit 0 – or 'na' are never touched. Each op carries o: null, so a
+   * cell that someone else filled in the meantime is reported, not overwritten.
+   */
+  function fillEmptyOps(cfg, card, pid, value) {
+    var v = value === 0 ? 0 : NA;
     var ops = [];
     people(cfg).forEach(function (p) {
       if (pid && p.id !== pid) return;
       stages(cfg).forEach(function (s) {
-        if (getCell(card, p.id, s.id) === null) ops.push({ k: 'e', p: p.id, s: s.id, v: NA, o: null });
+        if (getCell(card, p.id, s.id) === null) ops.push({ k: 'e', p: p.id, s: s.id, v: v, o: null });
       });
     });
     return ops;
