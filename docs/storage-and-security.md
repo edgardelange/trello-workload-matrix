@@ -41,7 +41,7 @@ is stored in this repository, on GitHub Pages or with any third party.
 | Scope | Key | Content |
 |---|---|---|
 | board / shared | `wmc` | Board configuration **and** available capacity |
-| card / shared | `wmd` | Workload estimates **and** (separately versioned) scheduling allocations of that card |
+| card / shared | `wmd` | Workload estimates, Phase Planning mappings and legacy scheduling allocations of that card (the last two separately versioned) |
 
 Browser storage (on the user's own device only):
 
@@ -56,14 +56,23 @@ Browser storage (on the user's own device only):
 {
   "v": 1, "rev": 4, "seq": 15, "lang": "nl",
   "people": [{ "id": "p1", "n": "Edgar", "x": 0 }, { "id": "p4", "n": "Extern", "x": 1 }],
-  "stages": [{ "id": "s5", "n": "Brainstorm" }, { "id": "s6", "n": "Ontwerp" }],
+  "stages": [{ "id": "s5", "n": "Brainstorm" }, { "id": "s6", "n": "Ontwerp" },
+             { "id": "s15", "n": "Deploy to customer", "ms": 1 }],
   "phases": [{ "id": "f10", "n": "3.2", "a": "2026-01-05", "b": "2026-02-13", "lb": [] }],
   "lp": "Werk", "hpd": 8, "xc": 0, "lists": [],
   "resp": { "src": "members", "cf": "" },
   "del": { "src": "labels", "cf": "" },
-  "cap": { "p1": { "f10": 80 } }
+  "cap": { "p1": { "f10": 80 } },
+  "pp": 1
 }
 ```
+
+- `stages[].ms`: 1 = milestone. It is a Phase Planning row only, never a
+  workload column, and is not counted in totals or the badge.
+- `pp`: the Phase Planning migration has been applied. A configuration stored
+  before Phase Planning (no `pp`) gets *Deploy to customer* appended once, on
+  read. Its id is `s` + (stored `seq` + 1), so every reader derives the same
+  id until the next save stores it. A removed milestone is never re-added.
 
 - `x`: 1 = external party. `xc`: 1 = external parties take part in capacity.
 - `phases[].lb`: explicit Trello label ids mapped to the subphase. When empty,
@@ -84,10 +93,20 @@ Browser storage (on the user's own device only):
 {
   "v": 1,
   "e": { "p1": { "s5": 2, "s6": 4.5, "s7": "na", "s9": 0 } },
-  "a": { "v": 1, "p": { "p1": { "h": { "f10": 4, "f11": 2.5 }, "b": 6.5 } } }
+  "a": { "v": 1, "p": { "p1": { "h": { "f10": 4, "f11": 2.5 }, "b": 6.5 } } },
+  "m": { "v": 1, "s": { "s6": ["f10", "f11"], "s8": ["f11"], "s15": ["f13"] }, "l": 1 }
 }
 ```
 
+- **`m` – Phase Planning.** It is versioned on its own (`m.v`). Per
+  development stage or milestone, it holds a **collection** of stable subphase
+  ids. A single stored id (`"s6": "f10"`) is read as `["f10"]`. Percentages
+  and allocated hours are **never** stored: they are always calculated as
+  remaining hours ÷ number of selected subphases. `l: 1` means "keep the legacy
+  allocation `a` of this card until the Phase Planning calculation is
+  adopted". Edits are per-cell select/deselect operations. They are
+  idempotent, so concurrent selections by different users merge without
+  overwriting each other.
 - **`e` – workload estimates.** Per person and development stage: a number of
   estimated *remaining* person-hours, `0` (no work remains) or `"na"`
   (explicitly not applicable). A **missing** cell means "no estimate yet". It
@@ -96,12 +115,29 @@ Browser storage (on the user's own device only):
   have their own version (`a.v`). Per person: hours per project subphase (`h`),
   and `b`, the person's remaining estimate when the allocation was saved.
   Allocations are written **only** by the Capacity Planning view. They are not
-  split by development stage (not required for v1.0).
+  split by development stage. Once a card has Phase Planning, `a` is used only
+  until the user resolves the migration (see below).
 - Totals are never stored. They are always calculated from these values.
-- Hours are kept with at most two decimals, and sums use integer hundredths
-  (no floating-point drift).
+- Hours are kept with at most two decimals, and sums of estimates use integer
+  hundredths (no floating-point drift). Phase Planning shares (e.g. ⅓ h) are
+  kept unrounded. Their sums are cleaned of floating-point noise below
+  10⁻⁸ h and rounded only for display, so no hours are lost or duplicated.
 
-### Allocation rules
+### Allocation source per card
+
+| Card data | Source | Planning uses |
+|---|---|---|
+| no mapping on any workload stage | `legacy` | `a` and work labels (table below) |
+| mappings, no `a` | `phase` | the mappings only: per person and stage, R_stage ÷ n to each selected subphase; unassigned stages are unallocated |
+| mappings and `a`, no `l` | `migrate` | `a` (unchanged) – flagged *Migratie: kies bron* |
+| mappings, `a` and `l: 1` | `kept` | `a` |
+
+*Adopt new calculation* removes `a` (with the usual conflict check) and
+clears `l`. Exactly one source counts per card, so hours are never counted
+twice. A subphase that is later removed keeps its share in the *removed
+subphase* column. It is not silently redistributed.
+
+### Allocation rules (legacy)
 
 For each card and person, with *R* the person's known remaining estimate and
 *L* the subphases recognised from the card's labels:
@@ -128,6 +164,7 @@ scope/visibility pair." The Power-Up refuses to write above 4000 characters
 and shows an error. Typical sizes:
 
 - a card with all 20 cells filled and 4 allocations over 5 subphases: ≈ 1,100 characters;
+- the same card with every Phase Planning cell selected: under 1,500 characters;
 - the default configuration: ≈ 900 characters; with dates, label mappings and full capacity: under 2,000 characters.
 
 The settings screen shows the current configuration size. Very many people or

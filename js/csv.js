@@ -92,16 +92,21 @@
 
   var PLAN_HEADER = ['recordType', 'cardId', 'cardName', 'cardUrl', 'list', 'responsibility', 'deliverySubphase',
     'person', 'personType', 'estimatedRemainingHours', 'estimateComplete', 'allocatedSubphase', 'allocatedHours',
-    'allocationType', 'unallocatedHours', 'allocationStatus', 'availableCapacity', 'plannedInSubphase', 'capacityBalance'];
+    'allocationType', 'unallocatedHours', 'allocationStatus', 'availableCapacity', 'plannedInSubphase', 'capacityBalance',
+    'allocationSource', 'stage'];
 
   /*
    * Capacity Planning: one row per card/person/allocated subphase, plus one
    * row per card/person for unallocated hours, plus capacity rows per
    * person/subphase (record type "capacity").
+   * Cards with Phase Planning get one row per person/stage/subphase (the
+   * calculated equal share, unrounded until formatted) and one unallocated
+   * row per stage without subphase, so stage contributions stay traceable.
    */
   function planningCsv(cfg, plan, labels, lang) {
     var rows = [];
     function phaseName(fid) { var f = M.byId(cfg.phases, fid); return f ? f.n : fid; }
+    function stageName(sid) { var s = M.byId(cfg.stages, sid); return s ? s.n : sid; }
     plan.cards.forEach(function (c) {
       var rec = c.rec;
       c.alloc.persons.forEach(function (st) {
@@ -110,16 +115,21 @@
           p.n, p.x ? L(labels, 'external') : L(labels, 'internal'), st.remaining,
           st.incomplete || st.noEstimate ? L(labels, 'no') : L(labels, 'yes')];
         var status = L(labels, 'status.' + st.status);
-        var fids = Object.keys(st.alloc);
-        fids.forEach(function (fid) {
+        var source = L(labels, 'source.' + (st.source || 'legacy'));
+        function allocRow(fid, hours, sid) {
           var bal = B.inCapacity(cfg, p) ? B.balance(cfg, st.pid, fid, (plan.planned[st.pid] || {})[fid]) : null;
-          rows.push([L(labels, 'type.allocation')].concat(base).concat([phaseName(fid), st.alloc[fid],
+          rows.push([L(labels, 'type.allocation')].concat(base).concat([phaseName(fid), hours,
             L(labels, 'alloc.' + st.type), null, status,
-            bal ? bal.cap : null, bal ? bal.planned : null, bal ? bal.balance : null]));
-        });
-        if (st.unallocated > 0 || !fids.length) {
-          rows.push([L(labels, 'type.unallocated')].concat(base).concat(['', null, '', st.unallocated, status, null, null, null]));
+            bal ? bal.cap : null, bal ? bal.planned : null, bal ? bal.balance : null, source, sid ? stageName(sid) : '']));
         }
+        function unallocRow(hours, sid) {
+          rows.push([L(labels, 'type.unallocated')].concat(base).concat(['', null, '', hours, status, null, null, null, source, sid ? stageName(sid) : '']));
+        }
+        var fids = Object.keys(st.alloc);
+        if (st.parts) st.parts.forEach(function (x) { allocRow(x.fid, x.hours, x.sid); });
+        else fids.forEach(function (fid) { allocRow(fid, st.alloc[fid], ''); });
+        if (st.unmapped && st.unmapped.length) st.unmapped.forEach(function (x) { unallocRow(x.hours, x.sid); });
+        else if (st.unallocated > 0 || !fids.length) unallocRow(st.unallocated, '');
       });
     });
     plan.people.forEach(function (p) {
@@ -128,7 +138,7 @@
         var bal = B.balance(cfg, p.id, f.id, plan.planned[p.id][f.id]);
         rows.push([L(labels, 'type.capacity'), '', '', '', '', '', '', p.n,
           p.x ? L(labels, 'external') : L(labels, 'internal'), null, '', f.n, null, '', null, '',
-          bal.cap, bal.planned, bal.balance]);
+          bal.cap, bal.planned, bal.balance, '', '']);
       });
     });
     return toCsv(header(PLAN_HEADER, labels), rows, lang);

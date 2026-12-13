@@ -11,7 +11,9 @@
  * {
  *   v: 1, rev: 3, seq: 15, lang: "nl",
  *   people: [{ id: "p1", n: "Edgar", x: 0 }, { id: "p4", n: "Extern", x: 1 }],   x = external
- *   stages: [{ id: "s5", n: "Brainstorm" }, ...],                                development stages
+ *   stages: [{ id: "s5", n: "Brainstorm" }, ..., { id: "s15", n: "Deploy to customer", ms: 1 }],
+ *                        development stages; ms = milestone (Phase Planning only, never
+ *                        a workload column in the card matrix)
  *   phases: [{ id: "f10", n: "3.2", a: "2026-01-05", b: "2026-02-13",           project subphases
  *              lb: ["<labelId>"] }, ...],                                       explicit label mapping
  *   lp: "Werk",          label prefix for automatic recognition ("Werk 3.2")
@@ -20,7 +22,8 @@
  *   lists: [],           Trello list ids whose cards are tasks (empty = all lists)
  *   resp: { src: "members" | "field", cf: "<customFieldId>" },   card responsibility
  *   del:  { src: "labels"  | "field", cf: "<customFieldId>" },   delivery subphase
- *   cap: { "p1": { "f10": 120 } }   available remaining capacity (hours)
+ *   cap: { "p1": { "f10": 120 } },  available remaining capacity (hours)
+ *   pp: 1                           Phase Planning migration applied (milestone added once)
  * }
  * Entities that are removed get "off: 1" (soft delete) so stored estimates and
  * allocations always keep a valid reference and can be restored.
@@ -29,7 +32,8 @@
  * {
  *   v: 1,
  *   e: { "p1": { "s5": 4.5, "s6": 0, "s7": "na" } },      estimates (sparse)
- *   a: { v: 1, p: { "p1": { h: { "f10": 3, "f11": 1.5 }, b: 4.5 } } }   allocations
+ *   a: { v: 1, p: { "p1": { h: { "f10": 3, "f11": 1.5 }, b: 4.5 } } },  legacy allocations
+ *   m: { v: 1, s: { "s6": ["f10", "f11"], "s15": ["f13"] }, l: 1 }     Phase Planning
  * }
  *  - A missing cell means "no estimate yet"; 0 means "no work remains";
  *    "na" means "explicitly not applicable" (counts as 0, but is not missing).
@@ -37,6 +41,11 @@
  *    the person's remaining estimate at the time the allocation was saved, so a
  *    later change of the estimate can be detected and flagged – allocations are
  *    never adjusted automatically.
+ *  - Phase Planning ("m") maps each development stage to a collection of
+ *    subphase ids. Percentages and allocated hours are never stored: they are
+ *    always calculated (remaining hours / number of selected subphases).
+ *    "l: 1" = keep the legacy allocation ("a") of this card until the user
+ *    adopts the Phase Planning calculation.
  */
 (function (root, factory) {
   'use strict';
@@ -65,6 +74,8 @@
   var DEFAULT_PEOPLE = [['Edgar', 0], ['Marcel', 0], ['Kevin', 0], ['Extern', 1]];
   var DEFAULT_STAGES = ['Brainstorm', 'Ontwerp', 'Ontwerp Review', 'Productie', 'Productie Review'];
   var DEFAULT_PHASES = ['3.2', '3.3', '3.4', '4.1', '4.2'];
+  /* Scheduling milestones: rows of Phase Planning without a workload column. */
+  var DEFAULT_MILESTONES = ['Deploy to customer'];
 
   /* ------------------------------------------------------------ helpers */
 
@@ -87,6 +98,13 @@
   function toCents(h) { return Math.round(h * 100); }
   function fromCents(c) { return c / 100; }
   function round2(h) { return fromCents(toCents(h)); }
+  /*
+   * Phase Planning splits hours into thirds, sevenths, …: those shares are
+   * kept unrounded. clean() is applied to sums only and removes the
+   * floating-point noise (below 1e-8 h), so equal shares add up to exactly
+   * the original hours. Rounding to two decimals happens only for display.
+   */
+  function clean(h) { var r = Math.round(h * 1e8) / 1e8; return r === 0 ? 0 : r; }
 
   function validHours(v) { return typeof v === 'number' && isFinite(v) && v >= 0 && v <= MAX_HOURS; }
 
@@ -151,8 +169,12 @@
       lists: [],
       resp: { src: 'members', cf: '' },
       del: { src: 'labels', cf: '' },
-      cap: {}
+      cap: {},
+      pp: 1
     };
+    // Milestones come after the subphases so the ids of a default board stay
+    // p1–p4, s5–s9, f10–f14 (and s15 for "Deploy to customer").
+    DEFAULT_MILESTONES.forEach(function (n) { cfg.stages.push({ id: next('s'), n: n, ms: 1 }); });
     cfg.seq = seq;
     return cfg;
   }
@@ -211,7 +233,7 @@
       seq: typeof raw.seq === 'number' && raw.seq >= 0 ? Math.floor(raw.seq) : 0,
       lang: typeof raw.lang === 'string' && /^[a-z]{2}$/.test(raw.lang) ? raw.lang : 'nl',
       people: normEntities(raw.people, function (item, e) { item.x = e.x ? 1 : 0; }),
-      stages: normEntities(raw.stages),
+      stages: normEntities(raw.stages, function (item, e) { if (e.ms) item.ms = 1; }),
       phases: normEntities(raw.phases, function (item, e) {
         item.a = typeof e.a === 'string' && DATE_RE.test(e.a) ? e.a : '';
         item.b = typeof e.b === 'string' && DATE_RE.test(e.b) ? e.b : '';
@@ -223,7 +245,8 @@
       lists: trelloIds(raw.lists),
       resp: normSource(raw.resp, ['members', 'field']),
       del: normSource(raw.del, ['labels', 'field']),
-      cap: {}
+      cap: {},
+      pp: 1
     };
     var ids = Object.create(null);
     var maxNum = 0;
@@ -231,6 +254,14 @@
       list.forEach(function (e) { ids[e.id] = true; maxNum = Math.max(maxNum, idNumber(e.id)); });
     });
     if (cfg.seq < maxNum) cfg.seq = maxNum;
+    /*
+     * One-time migration for Phase Planning: boards configured before it get
+     * the default milestone(s). The id is derived from the stored sequence, so
+     * every reader computes the same id until a save stores it.
+     */
+    if (!raw.pp && cfg.stages.length && !cfg.stages.some(function (s) { return s.ms; })) {
+      DEFAULT_MILESTONES.forEach(function (n) { cfg.stages.push({ id: nextId(cfg, 's'), n: n, ms: 1 }); });
+    }
     var personIds = idSet(cfg.people);
     var phaseIds = idSet(cfg.phases);
     if (isObj(raw.cap)) {
@@ -254,7 +285,10 @@
 
   function active(list) { return list.filter(function (e) { return !e.off; }); }
   function people(cfg) { return active(cfg.people); }
-  function stages(cfg) { return active(cfg.stages); }
+  /* Workload stages: the columns of the card matrix (milestones excluded). */
+  function stages(cfg) { return active(cfg.stages).filter(function (s) { return !s.ms; }); }
+  /* Rows of Phase Planning: workload stages and milestones, in configuration order. */
+  function planStages(cfg) { return active(cfg.stages); }
   function phases(cfg) { return active(cfg.phases); }
   function byId(list, id) {
     for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i];
@@ -319,8 +353,43 @@
       });
       if (Object.keys(ap).length) card.a = { v: 1, p: ap };
     }
+    var m = normalizeMap(raw.m);
+    if (m) card.m = m;
     return card;
   }
+
+  /*
+   * Phase Planning data. Accepts a collection of subphase ids per stage and,
+   * for backwards compatibility, a single id (migrated to a collection).
+   * Unknown versions are ignored rather than misread.
+   */
+  function normalizeMap(raw) {
+    if (!isObj(raw) || (raw.v !== undefined && raw.v !== 1) || !isObj(raw.s)) return null;
+    var s = {};
+    Object.keys(raw.s).forEach(function (sid) {
+      if (!validId(sid)) return;
+      var v = raw.s[sid];
+      var list = typeof v === 'string' ? [v] : (Array.isArray(v) ? v : []);
+      var seen = Object.create(null);
+      var fids = list.filter(function (fid) {
+        if (!validId(fid) || seen[fid]) return false;
+        seen[fid] = true;
+        return true;
+      });
+      if (fids.length) s[sid] = fids;
+    });
+    if (!Object.keys(s).length) return null;
+    var out = { v: 1, s: s };
+    if (raw.l) out.l = 1;
+    return out;
+  }
+
+  /* Selected subphase ids of a stage (stored order). */
+  function getMap(card, sid) {
+    return card.m && has(card.m.s, sid) ? card.m.s[sid].slice() : [];
+  }
+  function isMapped(card, sid, fid) { return getMap(card, sid).indexOf(fid) >= 0; }
+  function keepLegacy(card) { return !!(card.m && card.m.l); }
 
   function getCell(card, pid, sid) {
     var row = card.e[pid];
@@ -353,6 +422,9 @@
    *                            o = the value the user saw before editing
    *   { k: 'a', p, h, b, o }  replace a person's allocation (h = null removes it);
    *                            o = the allocation the user saw (null = none)
+   *   { k: 'm', s, f, v, o }  Phase Planning: select (v true) or deselect (false)
+   *                            subphase f for stage s; o = selection the user saw
+   *   { k: 'l', v, o }        keep (1) or stop keeping (0) the legacy allocation
    */
   function applyOp(card, op) {
     var next = clone(card);
@@ -376,6 +448,16 @@
         delete next.a.p[op.p];
         if (!Object.keys(next.a.p).length) delete next.a;
       }
+    } else if (op.k === 'm') {
+      var map = next.m || { v: 1, s: {} };
+      var list = getMap(next, op.s).filter(function (f) { return f !== op.f; });
+      if (op.v) list.push(op.f);
+      if (list.length) map.s[op.s] = list; else delete map.s[op.s];
+      next.m = map;
+      var norm = normalizeMap(next.m);
+      if (norm) next.m = norm; else delete next.m;
+    } else if (op.k === 'l') {
+      if (next.m) { if (op.v) next.m.l = 1; else delete next.m.l; }
     }
     return next;
   }
@@ -383,6 +465,8 @@
   function opSatisfied(card, op) {
     if (op.k === 'e') return getCell(card, op.p, op.s) === cellValue(op.v);
     if (op.k === 'a') return sameAlloc(getAlloc(card, op.p), cleanAlloc(op.h ? { h: op.h, b: op.b } : null));
+    if (op.k === 'm') return isMapped(card, op.s, op.f) === !!op.v;
+    if (op.k === 'l') return keepLegacy(card) === !!op.v || (!!op.v && !card.m);
     return false;
   }
 
@@ -395,6 +479,8 @@
     if (!has(op, 'o') || opSatisfied(card, op)) return false;
     if (op.k === 'e') return getCell(card, op.p, op.s) !== cellValue(op.o);
     if (op.k === 'a') return !sameAlloc(getAlloc(card, op.p), cleanAlloc(op.o));
+    if (op.k === 'm') return isMapped(card, op.s, op.f) !== !!op.o;
+    if (op.k === 'l') return keepLegacy(card) !== !!op.o;
     return false;
   }
 
@@ -452,7 +538,8 @@
   /* Data on the card that refers to removed or unknown people/stages/phases. */
   function orphans(cfg, card) {
     var pAct = idSet(people(cfg)), sAct = idSet(stages(cfg)), fAct = idSet(phases(cfg));
-    var out = { estimates: 0, allocations: 0 };
+    var out = { estimates: 0, allocations: 0, mappings: 0 };
+    var stAll = idSet(planStages(cfg));
     Object.keys(card.e).forEach(function (pid) {
       Object.keys(card.e[pid]).forEach(function (sid) {
         if (!pAct[pid] || !sAct[sid]) out.estimates++;
@@ -463,6 +550,11 @@
         Object.keys(card.a.p[pid].h).forEach(function (fid) {
           if (card.a.p[pid].h[fid] > 0 && (!pAct[pid] || !fAct[fid])) out.allocations++;
         });
+      });
+    }
+    if (card.m) {
+      Object.keys(card.m.s).forEach(function (sid) {
+        card.m.s[sid].forEach(function (fid) { if (!stAll[sid] || !fAct[fid]) out.mappings++; });
       });
     }
     return out;
@@ -505,6 +597,7 @@
     DEFAULT_PEOPLE: DEFAULT_PEOPLE,
     DEFAULT_STAGES: DEFAULT_STAGES,
     DEFAULT_PHASES: DEFAULT_PHASES,
+    DEFAULT_MILESTONES: DEFAULT_MILESTONES,
     isObj: isObj,
     has: has,
     clone: clone,
@@ -513,6 +606,7 @@
     toCents: toCents,
     fromCents: fromCents,
     round2: round2,
+    clean: clean,
     validHours: validHours,
     cellValue: cellValue,
     parseHours: parseHours,
@@ -523,6 +617,7 @@
     idSet: idSet,
     people: people,
     stages: stages,
+    planStages: planStages,
     phases: phases,
     byId: byId,
     isExternal: isExternal,
@@ -533,6 +628,10 @@
     normalizeCard: normalizeCard,
     getCell: getCell,
     getAlloc: getAlloc,
+    normalizeMap: normalizeMap,
+    getMap: getMap,
+    isMapped: isMapped,
+    keepLegacy: keepLegacy,
     sameAlloc: sameAlloc,
     cleanAlloc: cleanAlloc,
     applyOp: applyOp,

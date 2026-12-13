@@ -82,6 +82,7 @@
     var items = cfg[kind].filter(function (e) { return !e.off; });
     var head = [h('th', null, tr('settings.name'))];
     if (kind === 'people') head.push(h('th', { class: 'wm-center' }, tr('settings.external')));
+    if (kind === 'stages') head.push(h('th', { class: 'wm-center', title: tr('settings.milestoneHelp') }, tr('settings.milestone')));
     if (kind === 'phases') head.push(h('th', null, tr('settings.start')), h('th', null, tr('settings.end')), h('th', null, tr('settings.labels')));
     head.push(h('th', { class: 'wm-actions' }, ''));
 
@@ -97,6 +98,13 @@
           type: 'checkbox', checked: !!e.x, disabled: disabled, 'aria-label': tr('settings.externalFor', { name: e.n }),
           'data-focus-key': kind + ':x:' + e.id,
           onchange: function (ev) { change(function () { e.x = ev.target.checked ? 1 : 0; }); }
+        })));
+      }
+      if (kind === 'stages') {
+        cells.push(h('td', { class: 'wm-center' }, h('input', {
+          type: 'checkbox', checked: !!e.ms, disabled: disabled, 'aria-label': tr('settings.milestoneFor', { name: e.n }),
+          title: tr('settings.milestoneHelp'), 'data-focus-key': kind + ':ms:' + e.id,
+          onchange: function (ev) { change(function () { if (ev.target.checked) e.ms = 1; else delete e.ms; }); }
         })));
       }
       if (kind === 'phases') {
@@ -298,7 +306,7 @@
     var next = M.normalizeConfig(M.clone(state.cfg));
     if (!force && state.recs) {
       var impact = B.configImpact(state.stored, next, state.recs);
-      if (impact.estimates || impact.allocations || impact.labelLost) {
+      if (impact.estimates || impact.allocations || impact.labelLost || impact.mappings) {
         state.confirm = impact;
         render();
         return;
@@ -330,6 +338,7 @@
     if (c.estimates) lines.push(tr('impact.estimates', { count: c.estimates }));
     if (c.allocations) lines.push(tr('impact.allocations', { count: c.allocations }));
     if (c.labelLost) lines.push(tr('impact.labelLost', { count: c.labelLost }));
+    if (c.mappings) lines.push(tr('impact.mappings', { count: c.mappings }));
     return h('div', { class: 'wm-note wm-note-warn wm-confirm', role: 'alertdialog', 'aria-label': tr('impact.title') }, [
       h('p', null, h('strong', null, tr('impact.title', { cards: c.cards }))),
       h('ul', null, lines.map(function (l) { return h('li', null, l); })),

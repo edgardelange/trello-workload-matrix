@@ -228,9 +228,11 @@
     var cfg = cfg0();
     eq(cfg.people.map(function (p) { return p.n; }), ['Edgar', 'Marcel', 'Kevin', 'Extern']);
     eq(cfg.people.map(function (p) { return p.x; }), [0, 0, 0, 1]);
-    eq(cfg.stages.map(function (s) { return s.n; }), ['Brainstorm', 'Ontwerp', 'Ontwerp Review', 'Productie', 'Productie Review']);
+    eq(M.stages(cfg).map(function (s) { return s.n; }), ['Brainstorm', 'Ontwerp', 'Ontwerp Review', 'Productie', 'Productie Review']);
     eq(cfg.phases.map(function (f) { return f.n; }), ['3.2', '3.3', '3.4', '4.1', '4.2']);
-    eq(cfg.stages.map(function (s) { return s.id; }), ST);
+    eq(M.stages(cfg).map(function (s) { return s.id; }), ST);
+    eq(M.planStages(cfg).map(function (s) { return s.id; }), ST.concat(['s15']), 'Phase Planning rows: stages + milestone');
+    eq(M.byId(cfg.stages, 's15'), { id: 's15', n: 'Deploy to customer', ms: 1 });
     eq(M.normalizeConfig(M.clone(cfg)), cfg, 'round trip');
   });
 
@@ -270,7 +272,7 @@
     var cfg = cfg0();
     var a = M.addEntity(cfg, 'people', 'Anna');
     var s = M.addEntity(cfg, 'stages', 'Test');
-    eq([a.id, s.id], ['p15', 's16']);
+    eq([a.id, s.id], ['p16', 's17'], 'after the default milestone s15');
     var re = M.normalizeConfig({ v: 1, seq: 2, people: [{ id: 'p40', n: 'X' }], stages: [], phases: [] });
     eq(M.addEntity(re, 'people', 'Y').id, 'p41');
   });
@@ -574,9 +576,10 @@
     eq(types.filter(function (x) { return x === 'unallocated'; }).length, 1);
     eq(types.filter(function (x) { return x === 'capacity'; }).length, 15, '3 internal people × 5 subphases');
     var alloc = lines[types.indexOf('allocation') + 1].split(',');
-    eq(alloc.slice(-8), ['3.2', '4', 'manual', '', 'Partly allocated', '10', '4', '6']);
+    eq(alloc.slice(-10, -2), ['3.2', '4', 'manual', '', 'Partly allocated', '10', '4', '6']);
+    eq(alloc.slice(-2), ['Work labels', ''], 'allocation source and stage (legacy: no stage)');
     var un = lines[types.indexOf('unallocated') + 1].split(',');
-    eq(un.slice(-5)[0], '6', 'unallocated hours (indexed from the end: the subphase column is quoted)');
+    eq(un.slice(-7)[0], '6', 'unallocated hours (indexed from the end: the subphase column is quoted)');
     WM.i18n.setLanguage('nl');
   });
 
@@ -726,6 +729,311 @@
     M.people(big).forEach(function (p) { big.cap[p.id] = {}; M.phases(big).forEach(function (f) { big.cap[p.id][f.id] = 480.5; }); });
     big.phases.forEach(function (f) { f.a = '2026-01-05'; f.b = '2026-03-27'; f.lb = ['d00000000000000000000032']; });
     ok(M.size(big) < 2000, 'config size ' + M.size(big));
+  });
+
+  /* ------------------------------------------------------ phase planning */
+
+  var L34 = lbl('d00000000000000000000034', 'Werk 3.4');
+  var L42 = lbl('d00000000000000000000042', 'Werk 4.2');
+  var DEPLOY = 's15';
+
+  /* Card data with Phase Planning: map = { stageId: [phaseIds] }. */
+  function mapped(cells, map, alloc) {
+    var c = card(cells, alloc);
+    Object.keys(map).forEach(function (sid) {
+      map[sid].forEach(function (fid) { c = M.applyOp(c, { k: 'm', s: sid, f: fid, v: true }); });
+    });
+    return c;
+  }
+  /* Planned hours rounded to cents (presentation), for readable assertions. */
+  function r2(v) { return M.round2(v); }
+  function sumPlan(plan, pid) {
+    var t = plan.unallocated[pid];
+    Object.keys(plan.planned[pid]).forEach(function (k) { t += plan.planned[pid][k]; });
+    return M.clean(t);
+  }
+
+  test('phase planning: selecting a single subphase allocates 100%', function () {
+    var cfg = cfg0();
+    var r = rec(cfg, [L32], mapped(full({ edgar: 6 }), { s5: [F['3.2']] }));
+    eq(B.allocSource(cfg, r.data), 'phase');
+    eq(B.stageShare(cfg, r.data, 's5'), 1);
+    var st = B.allocState(cfg, r, 'p1');
+    eq([st.type, st.status, st.alloc, st.unallocated], ['phase', 'phase', { f10: 6 }, 0]);
+    ok(B.isConfirmed('phase'));
+    eq(B.planning(cfg, [r]).planned.p1.f10, 6);
+  });
+
+  test('phase planning: two subphases give 50/50 per person (Edgar 8, Marcel 2, Kevin 3)', function () {
+    var cfg = cfg0();
+    var data = mapped({ p1: { s6: 8 }, p2: { s6: 2 }, p3: { s6: 3 } }, { s6: [F['3.2'], F['3.3']] });
+    var plan = B.planning(cfg, [rec(cfg, [L32, L33], data)]);
+    eq([plan.planned.p1.f10, plan.planned.p1.f11], [4, 4]);
+    eq([plan.planned.p2.f10, plan.planned.p2.f11], [1, 1]);
+    eq([plan.planned.p3.f10, plan.planned.p3.f11], [1.5, 1.5]);
+    eq(B.stageShare(cfg, data, 's6'), 0.5);
+    eq(data.m, { v: 1, s: { s6: ['f10', 'f11'] } }, 'only the selection is stored, no percentages or hours');
+  });
+
+  test('phase planning: equal split over three, four and five subphases', function () {
+    var cfg = cfg0();
+    var all = [F['3.2'], F['3.3'], F['3.4'], F['4.1'], F['4.2']];
+    [3, 4, 5].forEach(function (n) {
+      var data = mapped({ p1: { s8: 10 } }, { s8: all.slice(0, n) });
+      var r = rec(cfg, [], data);
+      var plan = B.planning(cfg, [r]);
+      all.slice(0, n).forEach(function (fid) { eq(r2(plan.planned.p1[fid]), r2(10 / n), n + ' subphases: ' + fid); });
+      eq(sumPlan(plan, 'p1'), 10, 'total preserved for ' + n);
+      eq(B.stageShare(cfg, data, 's8'), 1 / n);
+    });
+  });
+
+  test('phase planning: allocation is independent per person and per stage', function () {
+    var cfg = cfg0();
+    var data = mapped({ p1: { s6: 8, s8: 6 }, p3: { s6: 3, s8: 9 } },
+      { s6: [F['3.2'], F['3.3']], s8: [F['3.3'], F['3.4'], F['4.1']] });
+    var plan = B.planning(cfg, [rec(cfg, [], data)]);
+    eq([plan.planned.p1.f10, plan.planned.p1.f11, plan.planned.p1.f12, plan.planned.p1.f13], [4, 6, 2, 2]);
+    eq([plan.planned.p3.f10, plan.planned.p3.f11, plan.planned.p3.f12, plan.planned.p3.f13], [1.5, 4.5, 3, 3]);
+    var contrib = plan.contrib.filter(function (c) { return c.pid === 'p1' && c.fid === 'f11'; });
+    eq(contrib.map(function (c) { return [c.sid, c.hours, c.share]; }), [['s6', 4, 0.5], ['s8', 2, 1 / 3]], 'drill-down per stage');
+  });
+
+  test('phase planning: no rounding loss and no duplicated hours', function () {
+    var cfg = cfg0();
+    var recs = [];
+    for (var i = 0; i < 100; i++) recs.push(rec(cfg, [], mapped({ p1: { s5: 1 }, p2: { s5: 0.01 } }, { s5: [F['3.2'], F['3.3'], F['3.4']] })));
+    var plan = B.planning(cfg, recs);
+    eq(sumPlan(plan, 'p1'), 100, '100 × 1 h over 3 subphases');
+    eq(sumPlan(plan, 'p2'), 1, '100 × 0.01 h over 3 subphases (thirds of a cent are not lost)');
+    ok(plan.planned.p1.f10 > 33.33 && plan.planned.p1.f10 < 33.34, 'unrounded: ' + plan.planned.p1.f10);
+    var bal = B.sumBalances(plan.phases.map(function (f) { return B.balance(cfg, 'p1', f.id, plan.planned.p1[f.id]); }));
+    eq(bal.planned, 100, 'balance totals are not affected by rounding');
+    var one = B.allocState(cfg, recs[0], 'p2');
+    eq([one.allocated + one.unallocated, one.remaining], [0.01, 0.01]);
+  });
+
+  test('phase planning: several stages in the same subphase, and overlapping stages', function () {
+    var cfg = cfg0();
+    var data = mapped({ p1: { s5: 2, s6: 4, s8: 6 } },
+      { s5: [F['3.2']], s6: [F['3.2'], F['3.3']], s8: [F['3.3'], F['3.4']] });
+    var r = rec(cfg, [L32, L33, L34], data);
+    var plan = B.planning(cfg, [r]);
+    eq([plan.planned.p1.f10, plan.planned.p1.f11, plan.planned.p1.f12], [4, 5, 3]);
+    eq(B.phaseCheck(cfg, r).warnings, [], 'overlap is allowed, labels match');
+  });
+
+  test('phase planning: unassigned stage with remaining hours is unallocated', function () {
+    var cfg = cfg0();
+    var r = rec(cfg, [L32], mapped({ p1: { s5: 2, s6: 5 } }, { s5: [F['3.2']] }));
+    var st = B.allocState(cfg, r, 'p1');
+    eq([st.status, st.allocated, st.unallocated], ['phaseun', 2, 5]);
+    ok(!B.isConfirmed('phaseun'));
+    var plan = B.planning(cfg, [r]);
+    eq(plan.unallocated.p1, 5);
+    var un = plan.contrib.filter(function (c) { return c.type === 'unallocated'; });
+    eq(un.map(function (c) { return [c.sid, c.hours]; }), [['s6', 5]], 'unallocated per stage');
+    eq(B.phaseCheck(cfg, r).warnings, [{ k: 'unmapped', sid: 's6', hours: 5 }]);
+  });
+
+  test('phase planning: estimate changes recalculate automatically, nothing is stored', function () {
+    var cfg = cfg0();
+    var data = mapped({ p1: { s6: 8 } }, { s6: [F['3.2'], F['3.3']] });
+    data = M.applyOp(data, { k: 'e', p: 'p1', s: 's6', v: 12 });
+    var plan = B.planning(cfg, [rec(cfg, [], data)]);
+    eq([plan.planned.p1.f10, plan.planned.p1.f11], [6, 6]);
+    eq(data.a, undefined, 'no stored copy of calculated allocations');
+    data = M.applyOp(data, { k: 'e', p: 'p1', s: 's6', v: 0 });
+    eq(B.allocState(cfg, rec(cfg, [], data), 'p1').status, 'none');
+  });
+
+  test('phase planning: selecting, deselecting and clearing subphases', function () {
+    var cfg = cfg0();
+    var data = mapped({ p1: { s6: 9 } }, { s6: [F['3.2'], F['3.3'], F['3.4']] });
+    eq(r2(B.planning(cfg, [rec(cfg, [], data)]).planned.p1.f10), 3);
+    data = M.applyOp(data, { k: 'm', s: 's6', f: F['3.3'], v: false });
+    eq(M.getMap(data, 's6'), ['f10', 'f12'], 'only that subphase is deselected');
+    var plan = B.planning(cfg, [rec(cfg, [], data)]);
+    eq([plan.planned.p1.f10, plan.planned.p1.f11, plan.planned.p1.f12], [4.5, 0, 4.5]);
+    data = M.applyOp(data, { k: 'm', s: 's6', f: F['4.1'], v: true });
+    eq(M.getMap(data, 's6'), ['f10', 'f12', 'f13'], 'selecting adds without deselecting others');
+    data = M.applyOp(data, { k: 'm', s: 's6', f: F['4.1'], v: true });
+    eq(M.getMap(data, 's6').length, 3, 'idempotent');
+    ['f10', 'f12', 'f13'].forEach(function (fid) { data = M.applyOp(data, { k: 'm', s: 's6', f: fid, v: false }); });
+    eq(data.m, undefined, 'cleared: nothing stored');
+    eq(B.allocSource(cfg, data), 'legacy', 'back to work labels');
+    eq(data.e, { p1: { s6: 9 } }, 'estimates untouched');
+  });
+
+  test('phase planning: Deploy to customer is a milestone without workload column', function () {
+    var cfg = cfg0();
+    ok(!M.stages(cfg).some(function (s) { return s.id === DEPLOY; }), 'not a workload column');
+    var data = mapped(full({ edgar: 4 }), { s5: [F['3.2']], s15: [F['4.1']] });
+    eq(M.summarize(cfg, data).cells, 20, 'card matrix still 4 × 5');
+    eq(M.badge(cfg, data), { kind: 'complete', hours: 4 }, 'badge: total remaining only');
+    eq(M.fillEmptyOps(cfg, M.emptyCard()).length, 20);
+    var onlyDeploy = mapped(full({ edgar: 4 }), { s15: [F['4.1']] });
+    eq(B.allocSource(cfg, onlyDeploy), 'legacy', 'a milestone alone does not switch the allocation source');
+    var chk = B.phaseCheck(cfg, rec(cfg, [L32, L41], data));
+    eq(chk.rows.map(function (x) { return [x.stage.id, x.fids, x.hours]; }).slice(-1), [[DEPLOY, ['f13'], 0]]);
+  });
+
+  test('phase planning: required work labels and label warnings', function () {
+    var cfg = cfg0();
+    var data = mapped({ p1: { s6: 4 } }, { s6: [F['3.2'], F['3.3']] });
+    var chk = B.phaseCheck(cfg, rec(cfg, [L32, L41], data));
+    eq(chk.required, [{ fid: 'f10', present: true }, { fid: 'f11', present: false }]);
+    eq(chk.warnings, [{ k: 'noLabel', fid: 'f11' }, { k: 'labelUnmapped', fid: 'f13' }]);
+    eq(B.phaseCheck(cfg, rec(cfg, [L32, L41], card({ p1: { s6: 4 } }))).warnings, [], 'no Phase Planning yet: no label warnings');
+  });
+
+  test('phase planning: delivery subphase and chronological order warnings', function () {
+    var cfg = cfg0();
+    cfg.del = { src: 'field', cf: 'cf0000000000000000000002' };
+    var ctx = { lists: [], customFields: [{ id: 'cf0000000000000000000002', type: 'text' }] };
+    function recDel(value, data, labels) {
+      return B.cardRecord(cfg, { id: 'x', name: 'n', idList: '', labels: labels || [], members: [],
+        customFieldItems: [{ idCustomField: 'cf0000000000000000000002', value: { text: value } }] }, data, ctx);
+    }
+    var data = mapped({ p1: { s6: 4, s8: 6 } }, { s6: [F['3.4']], s8: [F['3.2'], F['4.2']], s15: [F['4.2']] });
+    var w = B.phaseCheck(cfg, recDel('Werk 4.1', data, [L32, L34, L42])).warnings;
+    eq(w.filter(function (x) { return x.k === 'afterDelivery'; }).map(function (x) { return [x.sid, x.fids]; }),
+      [['s8', ['f14']], ['s15', ['f14']]], 'Productie and Deploy after delivery 4.1');
+    eq(w.filter(function (x) { return x.k === 'order'; }), [], 'overlapping Ontwerp/Productie is allowed');
+    var bad = mapped({ p1: { s6: 4, s8: 6 } }, { s6: [F['4.1']], s8: [F['3.2']] });
+    eq(B.phaseCheck(cfg, recDel('4.2', bad)).warnings.filter(function (x) { return x.k === 'order'; }),
+      [{ k: 'order', sid: 's6', after: 's8' }], 'Ontwerp only after Productie');
+    eq(B.phaseCheck(cfg, recDel('5.9', bad)).warnings.filter(function (x) { return x.k === 'deliveryUnknown'; }).length, 1);
+    eq(B.deliveryPhase(cfg, recDel('werk  3.3', bad)).fid, 'f11', 'prefix, case and spacing ignored');
+  });
+
+  test('phase planning: legacy manual allocation conflict – kept until resolved, never counted twice', function () {
+    var cfg = cfg0();
+    var data = mapped(full({ edgar: 10 }), { s5: [F['3.2'], F['3.3']] }, { p1: { h: { f10: 7, f11: 3 }, b: 10 } });
+    var r = rec(cfg, [L32, L33], data);
+    eq(B.allocSource(cfg, data), 'migrate');
+    var st = B.allocState(cfg, r, 'p1');
+    eq([st.status, st.legacyStatus, st.alloc], ['migrate', 'ok', { f10: 7, f11: 3 }], 'legacy numbers stay in use');
+    eq(st.phase.alloc, { f10: 5, f11: 5 }, 'new calculation available for comparison');
+    var plan = B.planning(cfg, [r]);
+    eq([plan.planned.p1.f10, plan.planned.p1.f11, sumPlan(plan, 'p1')], [7, 3, 10], 'no double counting');
+    eq(plan.migrate, 1);
+    ok(!B.isConfirmed('migrate'));
+    // keep legacy
+    var kept = M.applyOp(data, { k: 'l', v: 1, o: 0 });
+    eq(B.allocSource(cfg, kept), 'kept');
+    eq(B.allocState(cfg, rec(cfg, [L32, L33], kept), 'p1').status, 'ok');
+    // adopt the new calculation: legacy allocation removed, Phase Planning only
+    var adopted = M.applyOp(kept, { k: 'a', p: 'p1', h: null, b: 0, o: { h: { f10: 7, f11: 3 }, b: 10 } });
+    adopted = M.applyOp(adopted, { k: 'l', v: 0, o: 1 });
+    eq(B.allocSource(cfg, adopted), 'phase');
+    eq(adopted.m, { v: 1, s: { s5: ['f10', 'f11'] } });
+    var p2 = B.planning(cfg, [rec(cfg, [L32, L33], adopted)]);
+    eq([p2.planned.p1.f10, p2.planned.p1.f11], [5, 5]);
+  });
+
+  test('phase planning: single work label automatic allocation is replaced, not added', function () {
+    var cfg = cfg0();
+    var data = mapped(full({ edgar: 6 }), { s5: [F['3.3']] });
+    var plan = B.planning(cfg, [rec(cfg, [L32], data)]);
+    eq([plan.planned.p1.f10, plan.planned.p1.f11], [0, 6], 'mapping wins over the single label');
+  });
+
+  test('phase planning: data migration and backwards compatibility', function () {
+    var c = M.normalizeCard({ v: 1, e: { p1: { s6: 4 } }, m: { v: 1, s: { s6: 'f10', s7: ['f11', 'f11', 'bad id', 3], __proto__: ['f10'], s8: [] } } });
+    eq(c.m, { v: 1, s: { s6: ['f10'], s7: ['f11'] } }, 'single id -> collection, duplicates and junk removed');
+    eq(M.normalizeCard({ v: 1, e: {}, m: { v: 7, s: { s6: ['f10'] } } }).m, undefined, 'unknown version ignored');
+    eq(M.normalizeCard({ v: 1, e: { p1: { s5: 1 } }, a: { v: 1, p: { p1: { h: { f10: 1 }, b: 1 } } } }).m, undefined, 'old cards unchanged');
+    // configuration stored before Phase Planning: milestone added once, with a deterministic id
+    var old = M.clone(cfg0());
+    delete old.pp;
+    old.stages = old.stages.filter(function (s) { return !s.ms; });
+    old.seq = 14;
+    var a = M.normalizeConfig(M.clone(old)), b = M.normalizeConfig(M.clone(old));
+    eq(M.planStages(a).slice(-1)[0], { id: 's15', n: 'Deploy to customer', ms: 1 });
+    eq(a, b, 'every reader computes the same id');
+    eq(a.seq, 15);
+    eq(M.stages(a).map(function (s) { return s.id; }), ST, 'workload stages unchanged');
+    var removed = M.clone(a);
+    M.byId(removed.stages, 's15').off = 1;
+    eq(M.normalizeConfig(removed).stages.length, 6, 'a removed milestone is not re-added');
+    eq(M.planStages(M.normalizeConfig(removed)).length, 5);
+    eq(M.normalizeConfig({ v: 1, seq: 2, pp: 1, people: [], stages: [{ id: 's1', n: 'X' }], phases: [] }).stages.length, 1, 'migrated configs stay as they are');
+  });
+
+  test('phase planning: mapping ops are saved, merged and conflicts reported', function () {
+    var t = new MockTrello();
+    t.rawSet('card', M.CARD_KEY, { v: 1, e: { p1: { s6: 8 } }, m: { v: 1, s: { s6: 'f10' } } });
+    return S.commitCardOps(t, [{ k: 'm', s: 's6', f: 'f11', v: true, o: false }]).then(function (res) {
+      eq(res.conflicts, []);
+      eq(t.rawGet('card', M.CARD_KEY).m, { v: 1, s: { s6: ['f10', 'f11'] } }, 'old single id migrated, new id added');
+      eq(t.rawGet('card', M.CARD_KEY).e, { p1: { s6: 8 } }, 'estimates untouched');
+      // Meanwhile someone else deselected 3.2 and selected 4.1. Per-cell selections are idempotent:
+      // edits of other cells merge, the same edit made twice is simply satisfied – nothing is overwritten.
+      t.rawSet('card', M.CARD_KEY, { v: 1, e: { p1: { s6: 8 } }, m: { v: 1, s: { s6: ['f11', 'f13'] } } });
+      return S.commitCardOps(t, [{ k: 'm', s: 's6', f: 'f10', v: false, o: true }, { k: 'm', s: 's6', f: 'f12', v: true, o: false }, { k: 'm', s: 's7', f: 'f12', v: true, o: false }]);
+    }).then(function (res) {
+      eq(res.conflicts.length, 0);
+      eq(t.rawGet('card', M.CARD_KEY).m.s, { s6: ['f11', 'f13', 'f12'], s7: ['f12'] }, 'other user\'s 4.1 kept');
+    });
+  });
+
+  test('phase planning: workload overview filter by assigned subphase', function () {
+    var cfg = cfg0();
+    var a = rec(cfg, [L32, L33], mapped({ p1: { s6: 8 }, p3: { s8: 6 } }, { s6: [F['3.2'], F['3.3']], s8: [F['3.4']] }));
+    var b = rec(cfg, [L33], card(full({ edgar: 5 })));                       // legacy: single label -> 3.3
+    var c = rec(cfg, [L33], mapped({ p1: { s5: 2 } }, { s5: [F['3.2']] }));  // labelled 3.3, but assigned to 3.2
+    var agg = B.aggregate(cfg, [a, b, c], { phases: [F['3.3']] });
+    eq(agg.cards.map(function (x) { return x.rec.id; }), [a.id, b.id], 'assigned subphase, not the label');
+    eq(agg.total, 19, 'total remaining of the matching cards');
+    eq(agg.phaseAlloc.hours, 9, 'actually allocated to 3.3: 4 + 5');
+    var byLabel = B.aggregate(cfg, [a, b, c], { labels: [L33.id] });
+    eq(byLabel.cards.length, 3, 'label filter unchanged');
+    eq(byLabel.phaseAlloc, null);
+    var staged = B.aggregate(cfg, [a, b, c], { phases: [F['3.3']], stages: ['s6'] });
+    eq(staged.phaseAlloc, { hours: 4, legacySkipped: 1 });
+    eq(B.aggregate(cfg, [a, b, c], { phases: [F['3.3']], people: ['p3'] }).phaseAlloc.hours, 0);
+  });
+
+  test('phase planning: CSV rows per stage and subphase', function () {
+    WM.i18n.setLanguage('en');
+    var cfg = cfg0();
+    var plan = B.planning(cfg, [rec(cfg, [], mapped({ p1: { s6: 3, s8: 2 } }, { s6: [F['3.2'], F['3.3']] }))]);
+    var lines = C.planningCsv(cfg, plan, WM.ui.csvLabels(), 'en').replace('﻿', '').trim().split('\r\n');
+    var rows = lines.slice(1).filter(function (l) { return !/^capacity,/.test(l); }).map(function (l) { return l.split(','); });
+    eq(rows.map(function (r) { return [r[0], r[11], r[12], r[r.length - 2], r[r.length - 1]]; }), [
+      ['allocation', '3.2', '1.5', 'Phase Planning', 'Ontwerp'],
+      ['allocation', '3.3', '1.5', 'Phase Planning', 'Ontwerp'],
+      ['unallocated', '', '', 'Phase Planning', 'Productie']
+    ]);
+    WM.i18n.setLanguage('nl');
+  });
+
+  test('phase planning: settings impact and usage count mappings', function () {
+    var cfg = cfg0();
+    var r = rec(cfg, [], mapped({ p1: { s6: 2 } }, { s6: [F['3.2'], F['3.3']], s15: [F['3.3']] }));
+    eq(B.usage('phases', F['3.3'], [r]), { values: 2, cards: 1 });
+    eq(B.usage('stages', 's6', [r]), { values: 3, cards: 1 }, 'one estimate + two mappings');
+    var next = M.clone(cfg);
+    M.byId(next.phases, F['3.3']).off = 1;
+    eq(B.configImpact(cfg, next, [r]).mappings, 2);
+    var plan = B.planning(next, [r]);
+    eq(plan.planned.p1._removed, 1, 'share of a removed subphase is kept visible, not redistributed');
+    eq(M.orphans(next, r.data).mappings, 2);
+  });
+
+  test('phase planning: storage size stays within the Trello limit', function () {
+    var cfg = cfg0();
+    var c = M.emptyCard();
+    M.people(cfg).forEach(function (p) {
+      M.stages(cfg).forEach(function (s) { c = M.applyOp(c, { k: 'e', p: p.id, s: s.id, v: 123.75 }); });
+      c = M.applyOp(c, { k: 'a', p: p.id, h: { f10: 100.25, f11: 100.25, f12: 100.25, f13: 100.25, f14: 395 }, b: 618.75 });
+    });
+    M.planStages(cfg).forEach(function (s) {
+      M.phases(cfg).forEach(function (f) { c = M.applyOp(c, { k: 'm', s: s.id, f: f.id, v: true }); });
+    });
+    c = M.applyOp(c, { k: 'l', v: 1 });
+    ok(M.size({ wmd: c }) < 1500, 'everything selected, legacy kept: ' + M.size({ wmd: c }));
   });
 
   /* ---------------------------------------------------------------- i18n */

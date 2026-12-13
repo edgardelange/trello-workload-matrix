@@ -5,6 +5,11 @@
  *
  * Estimates (card matrix) are read-only here. Allocations are the only card
  * data written by this view; capacity is written to the board configuration.
+ *
+ * Cards with Phase Planning (mapped on the card itself) are allocated
+ * automatically: their hours are calculated, never edited here. For cards
+ * that also have a legacy manual allocation, this view offers the migration
+ * choice: adopt the Phase Planning calculation or keep the legacy allocation.
  */
 (function (root) {
   'use strict';
@@ -59,10 +64,26 @@
     var cls = {
       ok: 'wm-chip-ok', auto: 'wm-chip-ok', none: 'wm-chip-muted',
       partial: 'wm-chip-warn', multi: 'wm-chip-warn', nolabel: 'wm-chip-warn',
-      label: 'wm-chip-warn', changed: 'wm-chip-warn', conflict: 'wm-chip-error'
+      label: 'wm-chip-warn', changed: 'wm-chip-warn', conflict: 'wm-chip-error',
+      phase: 'wm-chip-ok', phaseun: 'wm-chip-warn', migrate: 'wm-chip-warn'
     }[status] || 'wm-chip-muted';
     var icon = B.isConfirmed(status) ? '' : (status === 'conflict' ? '✕ ' : '⚠ ');
     return h('span', { class: 'wm-chip ' + cls, title: tr('alloc.help.' + status) }, icon + tr('alloc.status.' + status) + (extra || ''));
+  }
+
+  function stageName(cfg, sid) {
+    var s = M.byId(cfg.stages, sid);
+    return s ? s.n : sid;
+  }
+
+  function sharePct(share) {
+    return M.formatHours(Math.round(share * 1000) / 10, dec()) + '%';
+  }
+
+  function sourceChip(source) {
+    var cls = { phase: 'wm-chip-info', legacy: 'wm-chip-muted', migrate: 'wm-chip-warn', kept: 'wm-chip-muted' }[source] || 'wm-chip-muted';
+    return h('span', { class: 'wm-chip ' + cls, title: tr('alloc.sourceHelp.' + source) },
+      (source === 'migrate' ? '⚠ ' : '') + tr('alloc.source.' + source));
   }
 
   /* ------------------------------------------------------------ filters */
@@ -131,18 +152,19 @@
         }, [value ? U.hours(value) : '–', issues ? h('span', { class: 'wm-issue-dot', title: tr('plan.cellIssues', { count: issues }) }, '⚠') : null]));
     }
 
+    // Totals are summed unrounded (equal shares such as 1/3 h) and rounded only for display.
     function personRow(p) {
       var total = 0;
       var cells = cols.map(function (fid) {
         var v = plan.planned[p.id][fid] || 0;
-        total += M.toCents(v);
+        total += v;
         return cellBtn(p, fid, v);
       });
       var un = plan.unallocated[p.id] || 0;
-      total += M.toCents(un);
+      total += un;
       return h('tr', { class: p.x ? 'wm-row-ext' : '' }, [
         h('th', { scope: 'row', class: 'wm-person' }, [p.n, p.x ? h('span', { class: 'wm-tag' }, tr('person.extShort')) : null])
-      ].concat(cells).concat([cellBtn(p, '', un), h('td', { class: 'wm-total' }, U.hours(M.fromCents(total)))]));
+      ].concat(cells).concat([cellBtn(p, '', un), h('td', { class: 'wm-total' }, U.hours(M.clean(total)))]));
     }
 
     function totalRow(label, list) {
@@ -150,12 +172,12 @@
       var grand = 0;
       var cells = cols.concat(['']).map(function (fid) {
         var c = 0;
-        list.forEach(function (p) { c += M.toCents(fid === '' ? plan.unallocated[p.id] : (plan.planned[p.id][fid] || 0)); });
+        list.forEach(function (p) { c += fid === '' ? plan.unallocated[p.id] : (plan.planned[p.id][fid] || 0); });
         grand += c;
-        return h('td', { class: 'wm-total' }, U.hours(M.fromCents(c)));
+        return h('td', { class: 'wm-total' }, U.hours(M.clean(c)));
       });
       return h('tr', { class: 'wm-subtotal' }, [h('th', { scope: 'row', class: 'wm-person' }, label)].concat(cells)
-        .concat([h('td', { class: 'wm-total wm-grand' }, U.hours(M.fromCents(grand)))]));
+        .concat([h('td', { class: 'wm-total wm-grand' }, U.hours(M.clean(grand)))]));
     }
 
     var head = h('thead', null, h('tr', null, [h('th', { scope: 'col', class: 'wm-col-person' }, tr('col.person'))]
@@ -198,6 +220,7 @@
       items.length ? h('div', { class: 'wm-table-wrap' }, h('table', { class: 'wm-table wm-list-table' }, [
         h('thead', null, h('tr', null, [
           h('th', { scope: 'col', class: 'wm-col-card' }, tr('col.card')), h('th', { scope: 'col' }, tr('col.list')),
+          h('th', { scope: 'col' }, tr('col.stage')),
           h('th', { scope: 'col' }, tr('col.workLabels')), h('th', { scope: 'col', class: 'wm-num-col' }, tr('col.hours')),
           h('th', { scope: 'col' }, tr('col.allocType')), h('th', { scope: 'col' }, tr('col.status')), h('th', { scope: 'col' }, '')
         ])),
@@ -205,15 +228,28 @@
           return h('tr', null, [
             h('td', { class: 'wm-col-card' }, ctx.cardLink(c.rec)),
             h('td', null, c.rec.listName),
+            h('td', { class: 'wm-drill-stage' }, c.sid ? [stageName(cfg, c.sid), c.share ? h('span', { class: 'wm-help' }, ' · ' + sharePct(c.share)) : null]
+              : h('span', { class: 'wm-help' }, tr('plan.allStages'))),
             h('td', null, c.rec.phases.map(function (fid) { return phaseName(cfg, fid); }).join(', ') || '–'),
             h('td', { class: 'wm-num-cell' }, U.hours(c.hours, c.st.incomplete)),
             h('td', null, tr('alloc.type.' + c.type)),
             h('td', null, statusChip(c.status)),
-            h('td', null, ctx.state.canWrite ? h('button', { type: 'button', class: 'wm-btn wm-btn-small', onclick: function () { openEditor(ctx, c.rec.id); } }, tr('plan.allocate')) : null)
+            h('td', null, editorButton(ctx, c.rec))
           ]);
         }))
       ])) : h('p', { class: 'wm-empty' }, tr('plan.drillEmpty'))
     ]);
+  }
+
+  /* Opens the allocation dialog: an editor for legacy cards, a read-only calculation for Phase Planning cards. */
+  function editorButton(ctx, rec) {
+    var src = B.allocSource(ctx.state.config, rec.data);
+    if (src === 'phase') {
+      return h('button', { type: 'button', class: 'wm-btn wm-btn-small', onclick: function () { openEditor(ctx, rec.id); } }, tr('plan.viewCalc'));
+    }
+    if (!ctx.state.canWrite) return null;
+    return h('button', { type: 'button', class: 'wm-btn wm-btn-small', onclick: function () { openEditor(ctx, rec.id); } },
+      src === 'migrate' ? tr('plan.migrate') : tr('plan.allocate'));
   }
 
   /* ---------------------------------------------------- capacity input */
@@ -345,7 +381,7 @@
     var extPlanned = 0, unalloc = 0;
     plan.people.forEach(function (p) {
       unalloc += M.toCents(plan.unallocated[p.id] || 0);
-      if (!B.inCapacity(cfg, p)) plan.phases.forEach(function (f) { extPlanned += M.toCents(plan.planned[p.id][f.id] || 0); });
+      if (!B.inCapacity(cfg, p)) plan.phases.forEach(function (f) { extPlanned += plan.planned[p.id][f.id] || 0; });
     });
     var overloaded = [];
     ps.forEach(function (p) {
@@ -359,7 +395,7 @@
       !anyCap ? h('p', { class: 'wm-note wm-note-info' }, tr('bal.noCapAtAll')) : null,
       overloaded.length ? h('p', { class: 'wm-note wm-note-error' }, '✕ ' + tr('bal.overloaded', { list: overloaded.join(', ') })) : null,
       ps.length ? h('div', { class: 'wm-table-wrap' }, h('table', { class: 'wm-table wm-agg wm-bal-table' }, [head, h('tbody', null, rows)])) : null,
-      extPlanned ? h('p', { class: 'wm-help' }, tr('bal.externalNote', { hours: U.hours(M.fromCents(extPlanned)) })) : null,
+      M.clean(extPlanned) ? h('p', { class: 'wm-help' }, tr('bal.externalNote', { hours: U.hours(M.clean(extPlanned)) })) : null,
       unalloc ? h('p', { class: 'wm-note wm-note-warn' }, '⚠ ' + tr('bal.unallocNote', { hours: U.hours(M.fromCents(unalloc)) })) : null
     ]);
   }
@@ -389,11 +425,12 @@
         h('td', { class: 'wm-col-card' }, ctx.cardLink(rec)),
         h('td', null, rec.listName),
         h('td', null, rec.phases.map(function (fid) { return phaseName(cfg, fid); }).join(', ') || h('span', { class: 'wm-help' }, tr('plan.noWorkLabel'))),
+        h('td', null, sourceChip(a.source)),
         h('td', { class: 'wm-num-cell' }, U.hours(a.remaining, partial)),
         h('td', { class: 'wm-num-cell' }, U.hours(a.allocated)),
         h('td', { class: 'wm-num-cell' + (a.unallocated > 0 ? ' wm-cell-unalloc' : '') }, U.hours(a.unallocated)),
         h('td', { title: details || null }, statusChip(a.status)),
-        h('td', null, ctx.state.canWrite ? h('button', { type: 'button', class: 'wm-btn wm-btn-small', onclick: function () { openEditor(ctx, rec.id); } }, tr('plan.allocate')) : null)
+        h('td', null, editorButton(ctx, rec))
       ]);
     }));
     return h('section', { class: 'wm-panel' }, [
@@ -405,7 +442,8 @@
       cards.length ? h('div', { class: 'wm-table-wrap wm-scroll-y', 'data-keep-scroll': 'alloc-tasks' }, h('table', { class: 'wm-table wm-list-table' }, [
         h('thead', null, h('tr', null, [
           h('th', { scope: 'col', class: 'wm-col-card' }, tr('col.card')), h('th', { scope: 'col' }, tr('col.list')),
-          h('th', { scope: 'col' }, tr('col.workLabels')), h('th', { scope: 'col', class: 'wm-num-col' }, tr('col.remaining')),
+          h('th', { scope: 'col' }, tr('col.workLabels')), h('th', { scope: 'col' }, tr('col.source')),
+          h('th', { scope: 'col', class: 'wm-num-col' }, tr('col.remaining')),
           h('th', { scope: 'col', class: 'wm-num-col' }, tr('col.allocated')), h('th', { scope: 'col', class: 'wm-num-col' }, tr('plan.unallocated')),
           h('th', { scope: 'col' }, tr('col.status')), h('th', { scope: 'col' }, '')
         ])),
@@ -428,6 +466,8 @@
     var cols = rec.phases.slice();
     M.people(cfg).forEach(function (p) {
       var st = B.allocState(cfg, rec, p.id);
+      // Editing a legacy allocation during migration: show its own status (changed, partial, …).
+      if (st.legacyStatus) st.status = st.legacyStatus;
       if (st.status === 'none' && !st.remaining && !st.noEstimate) return;
       if (st.noEstimate && st.type !== 'manual') return;
       Object.keys(st.alloc).forEach(function (fid) { if (cols.indexOf(fid) < 0) cols.push(fid); });
@@ -444,7 +484,7 @@
     var cfg = ctx.state.config;
     if (!view.editor) ctx.busy(true);
     var em = editorModel(cfg, rec);
-    view.editor = { cardId: cardId, rows: em.rows, cols: em.cols, error: '', saving: false };
+    view.editor = { cardId: cardId, rows: em.rows, cols: em.cols, error: '', saving: false, note: '' };
     ctx.render();
     setTimeout(function () {
       var first = document.querySelector('.wm-editor input, .wm-editor button');
@@ -544,10 +584,148 @@
     });
   }
 
+  /*
+   * Read-only table of calculated (or legacy) allocations per person and
+   * subphase. compare (optional): other allocations per person; differing
+   * cells are highlighted.
+   */
+  function allocTable(cfg, rows, compare, cls) {
+    var cols = [];
+    function addCols(alloc) { Object.keys(alloc).forEach(function (fid) { if (alloc[fid] > 0 && cols.indexOf(fid) < 0) cols.push(fid); }); }
+    rows.forEach(function (r) { addCols(r.alloc); });
+    if (compare) Object.keys(compare).forEach(function (pid) { addCols(compare[pid].alloc); });
+    var order = cfg.phases.map(function (f) { return f.id; });
+    cols.sort(function (a, b) { return order.indexOf(a) - order.indexOf(b); });
+    var head = h('thead', null, h('tr', null, [h('th', { scope: 'col', class: 'wm-col-person' }, tr('col.person')),
+      h('th', { scope: 'col', class: 'wm-num-col' }, tr('col.remaining'))]
+      .concat(cols.map(function (fid) { return h('th', { scope: 'col' }, phaseName(cfg, fid)); }))
+      .concat([h('th', { scope: 'col', class: 'wm-num-col' }, tr('plan.unallocated'))])));
+    var body = h('tbody', null, rows.map(function (r) {
+      var other = compare && compare[r.p.id];
+      return h('tr', null, [h('th', { scope: 'row', class: 'wm-person' }, r.p.n), h('td', { class: 'wm-num-cell' }, U.hours(r.remaining, r.incomplete))]
+        .concat(cols.map(function (fid) {
+          var v = r.alloc[fid] || 0;
+          var diff = other && M.toCents(v) !== M.toCents(other.alloc[fid] || 0);
+          return h('td', { class: 'wm-num-cell' + (diff ? ' wm-cell-diff' : '') }, v ? U.hours(v) : '–');
+        }))
+        .concat([h('td', { class: 'wm-num-cell' + (r.unallocated > 0 ? ' wm-cell-unalloc' : '') }, U.hours(r.unallocated))]));
+    }));
+    return h('div', { class: 'wm-table-wrap' }, h('table', { class: 'wm-table wm-agg ' + (cls || '') }, [head, body]));
+  }
+
+  /* Per-stage explanation of the Phase Planning calculation of a card. */
+  function stageList(cfg, rec) {
+    var chk = B.phaseCheck(cfg, rec);
+    return h('ul', { class: 'wm-plain-list wm-pp-stages' }, chk.rows.map(function (r) {
+      var txt = r.fids.length
+        ? r.fids.map(function (fid) { return phaseName(cfg, fid); }).join(', ') + ' (' + tr('pp.each', { pct: sharePct(r.share) }) + ')'
+        : (r.stage.ms ? '–' : tr('pp.unassigned'));
+      return h('li', null, [h('strong', null, r.stage.n), ': ' + txt, !r.stage.ms && r.hours ? h('span', { class: 'wm-help' }, ' · ' + U.hours(r.hours) + ' ' + tr('unit.h')) : null]);
+    }));
+  }
+
+  function phaseRows(cfg, rec) {
+    var rows = [];
+    M.people(cfg).forEach(function (p) {
+      var pa = B.phaseAlloc(cfg, rec.data, p.id);
+      var rem = B.personRemaining(cfg, rec.data, p.id);
+      if (!rem.hours && !pa.allocated) return;
+      rows.push({ p: p, remaining: rem.hours, incomplete: rem.missing > 0 && rem.filled > 0, alloc: pa.alloc, unallocated: pa.unallocated });
+    });
+    return rows;
+  }
+
+  function legacyRows(cfg, rec) {
+    var rows = [];
+    M.people(cfg).forEach(function (p) {
+      var st = B.allocState(cfg, rec, p.id);
+      if (st.status === 'none' && !st.remaining && !Object.keys(st.alloc).length) return;
+      rows.push({ p: p, remaining: st.remaining, incomplete: st.incomplete, alloc: st.alloc, unallocated: st.unallocated });
+    });
+    return rows;
+  }
+
+  /* Write migration ops (adopt Phase Planning / keep legacy) to the card. */
+  function migrate(ctx, rec, adopt) {
+    var ed = view.editor, cfg = ctx.state.config;
+    var data = rec.data, ops = [];
+    if (adopt) {
+      // Remove the legacy allocation of every person (also removed people), so nothing is counted twice.
+      Object.keys((data.a && data.a.p) || {}).forEach(function (pid) {
+        var x = data.a.p[pid];
+        ops.push({ k: 'a', p: pid, h: null, b: 0, o: { h: x.h, b: x.b } });
+      });
+      if (M.keepLegacy(data)) ops.push({ k: 'l', v: 0, o: 1 });
+    } else {
+      ops.push({ k: 'l', v: 1, o: 0 });
+    }
+    ed.saving = true; ed.error = ''; ctx.render();
+    ctx.markWrite();
+    S.commitCardOps(ctx.t, ops, rec.id).then(function (res) {
+      ctx.markWrite();
+      return ctx.refreshCard(rec.id, res.card).then(function () {
+        ed.saving = false;
+        var fresh = findRec(ctx, rec.id);
+        var em = editorModel(cfg, fresh);
+        ed.rows = em.rows; ed.cols = em.cols;
+        if (res.conflicts.length) ed.error = tr('editor.conflict', { count: res.conflicts.length });
+        else { ed.note = tr(adopt ? 'migrate.adopted' : 'migrate.keptDone'); ctx.setStatus('ok', ed.note); }
+        ctx.render();
+      });
+    }).catch(function (e) {
+      ed.saving = false;
+      return ctx.refreshCard(rec.id).then(function () {
+        ed.error = S.errorMessage(e);
+        ctx.render();
+      });
+    });
+  }
+
+  function renderPhasePanel(ctx, rec, src) {
+    var cfg = ctx.state.config, ed = view.editor;
+    var parts = [];
+    if (src === 'phase') {
+      parts.push(h('p', { class: 'wm-note wm-note-info' }, tr('editor.phaseInfo')));
+      parts.push(stageList(cfg, rec));
+      var rows = phaseRows(cfg, rec);
+      parts.push(rows.length ? allocTable(cfg, rows, null, 'wm-calc-table') : h('p', { class: 'wm-empty' }, tr('editor.nothing')));
+      return parts;
+    }
+    var legacy = legacyRows(cfg, rec);
+    var calc = phaseRows(cfg, rec);
+    var byPid = {};
+    calc.forEach(function (r) { byPid[r.p.id] = r; });
+    var legacyByPid = {};
+    legacy.forEach(function (r) { legacyByPid[r.p.id] = r; });
+    var same = legacy.every(function (r) { var c = byPid[r.p.id]; return Object.keys(r.alloc).concat(c ? Object.keys(c.alloc) : []).every(function (fid) {
+      return M.toCents(r.alloc[fid] || 0) === M.toCents((c && c.alloc[fid]) || 0);
+    }); });
+    parts.push(h('div', { class: 'wm-note ' + (src === 'migrate' ? 'wm-note-warn' : 'wm-note-info'), role: src === 'migrate' ? 'alert' : null }, [
+      h('p', null, h('strong', null, src === 'migrate' ? '⚠ ' + tr('migrate.title') : tr('migrate.keptTitle'))),
+      h('p', null, tr(src === 'migrate' ? 'migrate.help' : 'migrate.keptHelp')),
+      h('p', null, same ? tr('migrate.same') : tr('migrate.differs'))
+    ]));
+    parts.push(h('div', { class: 'wm-two-col' }, [
+      h('div', null, [h('h3', null, tr('migrate.legacyTitle')), allocTable(cfg, legacy, byPid, 'wm-calc-table')]),
+      h('div', null, [h('h3', null, tr('migrate.calcTitle')), allocTable(cfg, calc, legacyByPid, 'wm-calc-table'), stageList(cfg, rec)])
+    ]));
+    if (ctx.state.canWrite) {
+      parts.push(h('div', { class: 'wm-pick-actions wm-migrate-actions' }, [
+        h('button', { type: 'button', class: 'wm-btn wm-btn-primary', disabled: ed.saving, 'data-focus-key': 'mig-adopt',
+          title: tr('migrate.adoptHelp'), onclick: function () { migrate(ctx, rec, true); } }, tr('migrate.adopt')),
+        src === 'migrate' ? h('button', { type: 'button', class: 'wm-btn', disabled: ed.saving, 'data-focus-key': 'mig-keep',
+          title: tr('migrate.keepHelp'), onclick: function () { migrate(ctx, rec, false); } }, tr('migrate.keep')) : null
+      ]));
+    }
+    return parts;
+  }
+
   function renderEditor(ctx) {
     var ed = view.editor, cfg = ctx.state.config;
     var rec = findRec(ctx, ed.cardId);
     if (!rec) { view.editor = null; ctx.busy(false); return null; }
+    var src = B.allocSource(cfg, rec.data);
+    if (src === 'phase' || (src !== 'legacy' && !ed.legacy)) return renderPhaseEditor(ctx, rec, src);
     var labelled = rec.phases;
     var head = h('thead', null, h('tr', null, [h('th', { scope: 'col', class: 'wm-col-person' }, tr('col.person')),
       h('th', { scope: 'col', class: 'wm-num-col' }, tr('col.remaining'))]
@@ -667,6 +845,8 @@
         ]),
         h('p', { class: 'wm-help' }, tr('editor.labels') + ': ' + (labels.length ? labels.join(', ') : tr('plan.noWorkLabel'))),
         h('p', { class: 'wm-help' }, tr('editor.help')),
+        ed.legacy ? h('p', null, h('button', { type: 'button', class: 'wm-link-btn', disabled: ed.saving,
+          onclick: function () { ed.legacy = false; ed.error = ''; ctx.render(); } }, tr('migrate.back'))) : null,
         !rec.phases.length ? h('p', { class: 'wm-note wm-note-warn' }, tr('editor.noLabels')) : null,
         ed.rows.length ? h('div', { class: 'wm-table-wrap' }, h('table', { class: 'wm-table wm-agg wm-editor-table' }, [head, h('tbody', null, rows)]))
           : h('p', { class: 'wm-empty' }, tr('editor.nothing')),
@@ -675,6 +855,33 @@
           h('button', { type: 'button', class: 'wm-btn wm-btn-primary', disabled: ed.saving || !ed.rows.length, onclick: function () { saveEditor(ctx); } },
             ed.saving ? tr('status.saving') : tr('action.save')),
           h('button', { type: 'button', class: 'wm-btn', disabled: ed.saving, onclick: function () { closeEditor(ctx); } }, tr('action.cancel'))
+        ])
+      ]));
+  }
+
+  function renderPhaseEditor(ctx, rec, src) {
+    var ed = view.editor, cfg = ctx.state.config;
+    var labels = rec.labels.filter(function (l) { return B.labelPhases(cfg, [l]).length; }).map(function (l) { return l.name; });
+    var legacyEditor = null;
+    if (src !== 'phase' && ctx.state.canWrite) {
+      // While the legacy allocation is in use it can still be edited as before.
+      legacyEditor = h('p', null, h('button', { type: 'button', class: 'wm-link-btn', disabled: ed.saving, 'data-focus-key': 'mig-edit',
+        onclick: function () { ed.legacy = true; ed.note = ''; ctx.render(); } }, tr('migrate.editLegacy')));
+    }
+    return h('div', { class: 'wm-overlay', role: 'presentation', onclick: function (e) { if (e.target === e.currentTarget && !ed.saving) closeEditor(ctx); } },
+      h('div', { class: 'wm-editor', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'wm-editor-title',
+        onkeydown: function (e) { if (e.key === 'Escape' && !ed.saving) { e.stopPropagation(); closeEditor(ctx); } } }, [
+        h('div', { class: 'wm-panel-head' }, [
+          h('h2', { id: 'wm-editor-title' }, [tr(src === 'phase' ? 'editor.phaseTitle' : 'editor.title') + ': ', ctx.cardLink(rec)]),
+          h('button', { type: 'button', class: 'wm-icon-btn', 'aria-label': tr('action.close'), disabled: ed.saving, onclick: function () { closeEditor(ctx); } }, '×')
+        ]),
+        h('p', { class: 'wm-help' }, [tr('editor.labels') + ': ' + (labels.length ? labels.join(', ') : tr('plan.noWorkLabel')), ' · ', sourceChip(src)]),
+        renderPhasePanel(ctx, rec, src),
+        legacyEditor,
+        ed.note ? h('p', { class: 'wm-note wm-note-info', role: 'status' }, ed.note) : null,
+        ed.error ? h('p', { class: 'wm-note wm-note-error', role: 'alert' }, ed.error) : null,
+        h('div', { class: 'wm-editor-footer' }, [
+          h('button', { type: 'button', class: 'wm-btn', disabled: ed.saving, onclick: function () { closeEditor(ctx); } }, tr('action.close'))
         ])
       ]));
   }
@@ -701,6 +908,7 @@
       renderFilters(ctx, cfg, f),
       !M.phases(cfg).length ? h('p', { class: 'wm-note wm-note-warn' }, tr('plan.noPhases')) : null,
       issues ? h('p', { class: 'wm-note wm-note-warn' }, '⚠ ' + tr('plan.issues', { count: issues })) : null,
+      plan.migrate ? h('p', { class: 'wm-note wm-note-warn' }, '⚠ ' + tr('plan.migrateNote', { count: plan.migrate })) : null,
       renderPlanned(ctx, cfg, plan),
       renderCapacity(ctx, cfg, plan),
       renderBalance(ctx, cfg, plan),

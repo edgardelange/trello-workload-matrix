@@ -49,6 +49,7 @@
       .concat([{ value: '', label: tr('filter.noneValue') }]);
     var personOpts = M.people(cfg).map(function (p) { return { value: p.id, label: p.n }; });
     var stageOpts = M.stages(cfg).map(function (s) { return { value: s.id, label: s.n }; });
+    var phaseOpts = M.phases(cfg).map(function (ph) { return { value: ph.id, label: ph.n }; });
     var statusOpts = ['none', 'incomplete', 'complete'].map(function (s) { return { value: s, label: tr('est.status.' + s) }; });
 
     var modeToggle = h('div', { class: 'wm-mode', role: 'radiogroup', 'aria-label': tr('filter.labelMode') }, [
@@ -69,7 +70,7 @@
     kind.value = f.kind;
 
     var anyActive = f.lists.length || f.labels.length || f.people.length || f.resp.length || f.del.length ||
-      f.stages.length || f.status.length || f.kind !== 'all';
+      f.stages.length || f.status.length || f.kind !== 'all' || f.phases.length;
 
     return h('div', { class: 'wm-filters', role: 'group', 'aria-label': tr('filter.label') }, [
       U.multiSelect({ key: 'lists', label: tr('filter.lists'), options: listOpts, selected: f.lists, onChange: function (v) { setFilter(ctx, { lists: v }); } }),
@@ -80,6 +81,7 @@
       U.multiSelect({ key: 'people', label: tr('filter.people'), options: personOpts, selected: f.people, onChange: function (v) { setFilter(ctx, { people: v }); } }),
       U.multiSelect({ key: 'resp', label: tr('filter.resp'), options: respOpts, selected: f.resp, onChange: function (v) { setFilter(ctx, { resp: v }); } }),
       U.multiSelect({ key: 'del', label: tr('filter.del'), options: delOpts, selected: f.del, onChange: function (v) { setFilter(ctx, { del: v }); } }),
+      U.multiSelect({ key: 'phases', label: tr('filter.phases'), options: phaseOpts, selected: f.phases, onChange: function (v) { setFilter(ctx, { phases: v }); } }),
       U.multiSelect({ key: 'stages', label: tr('filter.stages'), options: stageOpts, selected: f.stages, onChange: function (v) { setFilter(ctx, { stages: v }); } }),
       h('label', { class: 'wm-inline-field' }, [h('span', { class: 'wm-help' }, tr('filter.kind') + ':'), kind]),
       U.multiSelect({ key: 'status', label: tr('filter.status'), options: statusOpts, selected: f.status, onChange: function (v) { setFilter(ctx, { status: v }); } }),
@@ -97,12 +99,15 @@
     ]);
   }
 
-  function renderTiles(agg) {
+  function renderTiles(cfg, agg) {
     var partial = agg.missing > 0 || agg.noEstimate.length > 0;
     var withEst = agg.cards.length - agg.noEstimate.length;
+    var pa = agg.phaseAlloc;
+    var phaseNames = pa ? agg.filter.phases.map(function (fid) { var ph = M.byId(cfg.phases, fid); return ph ? ph.n : fid; }).join(', ') : '';
     return h('div', { class: 'wm-tiles' }, [
       tile(partial ? tr('kpi.knownTotal') : tr('kpi.total'), U.hours(agg.total, partial) + ' ' + tr('unit.h'),
-        partial ? tr('kpi.partialHelp') : null),
+        pa ? tr('kpi.totalOnCards') : (partial ? tr('kpi.partialHelp') : null)),
+      pa ? tile(tr('kpi.allocatedIn', { phases: phaseNames }), U.hours(pa.hours) + ' ' + tr('unit.h'), tr('kpi.allocatedHelp')) : null,
       tile(tr('kpi.internal'), U.hours(agg.internal, partial) + ' ' + tr('unit.h')),
       tile(tr('kpi.external'), U.hours(agg.external, partial) + ' ' + tr('unit.h')),
       tile(tr('kpi.cards'), String(agg.cards.length), tr('kpi.withEstimate', { count: withEst })),
@@ -270,6 +275,10 @@
     var agg = B.aggregate(cfg, ctx.state.recs, f);
     var labelNote = (f.labels.length || f.del.length)
       ? h('p', { class: 'wm-note wm-note-info' }, tr('overview.labelNote')) : null;
+    var phaseNote = agg.phaseAlloc ? h('p', { class: 'wm-note wm-note-info' }, [
+      tr('overview.phaseNote'),
+      agg.phaseAlloc.legacySkipped ? ' ' + tr('overview.phaseLegacySkipped', { count: agg.phaseAlloc.legacySkipped }) : ''
+    ]) : null;
 
     var exportBtn = h('button', {
       type: 'button', class: 'wm-btn', 'aria-expanded': view.exportOpen ? 'true' : 'false',
@@ -286,7 +295,8 @@
         function () { view.exportOpen = false; ctx.render(); }) : null,
       renderFilters(ctx, cfg, f),
       labelNote,
-      renderTiles(agg),
+      phaseNote,
+      renderTiles(cfg, agg),
       renderMatrix(cfg, agg),
       renderCharts(cfg, agg),
       renderTasks(ctx, cfg, agg),

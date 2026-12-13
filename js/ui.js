@@ -282,10 +282,11 @@
     C.EST_HEADER.concat(C.PLAN_HEADER).forEach(function (k) { out['h.' + k] = tr('csv.h.' + k); });
     ['internal', 'external', 'missing', 'na', 'estimate', 'yes', 'no',
       'type.estimate', 'type.allocation', 'type.unallocated', 'type.capacity',
-      'alloc.auto', 'alloc.manual', 'alloc.none'].forEach(function (k) { out[k] = tr('csv.' + k); });
-    ['ok', 'auto', 'none', 'nolabel', 'multi', 'partial', 'changed', 'label', 'conflict'].forEach(function (s) {
+      'alloc.auto', 'alloc.manual', 'alloc.none', 'alloc.phase'].forEach(function (k) { out[k] = tr('csv.' + k); });
+    ['ok', 'auto', 'none', 'nolabel', 'multi', 'partial', 'changed', 'label', 'conflict', 'phase', 'phaseun', 'migrate'].forEach(function (s) {
       out['status.' + s] = tr('alloc.status.' + s);
     });
+    ['phase', 'legacy', 'migrate', 'kept'].forEach(function (s) { out['source.' + s] = tr('alloc.source.' + s); });
     return out;
   }
 

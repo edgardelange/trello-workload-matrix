@@ -40,11 +40,15 @@
   t.rawSet('board', M.CONFIG_KEY, cfg);
 
   function row(vals) { var o = {}; ['s5', 's6', 's7', 's8', 's9'].forEach(function (s, i) { if (vals[i] !== undefined) o[s] = vals[i]; }); return o; }
-  t.rawSet(c1, M.CARD_KEY, { v: 1, e: { p1: row([2, 8, 1, 12, 1]), p2: row(['na', 'na', 'na', 'na', 'na']), p3: row([0, 4, 1, 16, 2]), p4: row(['na', 'na', 'na', 'na', 'na']) } });
+  // Topic A: Phase Planning (Ontwerp over 3.2 + 3.3, Productie over 3.3 + 3.4) – label 3.3/3.4 missing on purpose.
+  t.rawSet(c1, M.CARD_KEY, { v: 1, e: { p1: row([2, 8, 1, 12, 1]), p2: row(['na', 'na', 'na', 'na', 'na']), p3: row([0, 4, 1, 16, 2]), p4: row(['na', 'na', 'na', 'na', 'na']) },
+    m: { v: 1, s: { s5: ['f10'], s6: ['f10', 'f11'], s7: ['f11'], s8: ['f11', 'f12'], s15: ['f13'] } } });
   t.rawSet(c2, M.CARD_KEY, { v: 1, e: { p1: row([1, 6, 1.5]), p2: row([0, 10, 1, 30, 1]), p4: row([undefined, undefined, undefined, 24]) },
     a: { v: 1, p: { p2: { h: { f10: 20, f11: 23 }, b: 42 } } } });
   t.rawSet(c3, M.CARD_KEY, { v: 1, e: { p1: row(['na', 'na', 'na', 'na', 'na']), p2: row(['na', 'na', 'na', 'na', 'na']), p3: row([4, 20, 2, 60, 4]), p4: row(['na', 'na', 'na', 'na', 'na']) },
-    a: { v: 1, p: { p3: { h: { f11: 40, f12: 40 }, b: 80 } } } });
+    a: { v: 1, p: { p3: { h: { f11: 40, f12: 40 }, b: 80 } } },
+    // Topic C: Phase Planning added while a legacy manual allocation exists (migration conflict).
+    m: { v: 1, s: { s6: 'f11', s8: ['f11', 'f12', 'f13'], s9: ['f13'] } } });
   t.rawSet(c5, M.CARD_KEY, { v: 1, e: { p1: row([0.5, 3, 0.5, 'na', 'na']), p2: row(['na', 'na', 'na', 'na', 'na']), p3: row(['na', 'na', 'na', 'na', 'na']), p4: row(['na', 'na', 'na', 'na', 'na']) } });
   t.rawSet(c6, M.CARD_KEY, { v: 1, e: { p1: row([0, 0, 0, 0, 0]), p2: row([0, 0, 0, 0, 0]), p3: row([0, 0, 0, 0, 0]), p4: row([0, 0, 0, 0, 0]) } });
   t.rawSet(c7, M.CARD_KEY, { v: 1, e: { p1: row(['na', 2, 1, 'na', 'na']), p2: row(['na', 'na', 'na', 'na', 'na']), p3: row(['na', 'na', 'na', 'na', 'na']), p4: row(['na', 'na', 'na', 40, 'na']) } });

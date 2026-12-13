@@ -118,6 +118,82 @@
       });
     }
 
+    /*
+     * Phase Planning matrix on the fictional card "Topic A" (Ontwerp over 3.2 + 3.3,
+     * Productie over 3.3 + 3.4, Productie Review unassigned) and the migration
+     * dialog in Capacity Planning ("Topic C": legacy allocation + Phase Planning).
+     */
+    function ppTests() {
+      var saved;
+      function btn(d, sid, fid) { return d.querySelector('[data-pp="' + sid + ':' + fid + '"]'); }
+      function share(d, sid) { return d.querySelector('[data-share="' + sid + '"]').textContent; }
+      return loadFrame('preview-section.html?card=1').then(function (w) {
+        var d = w.document, t = w.mockTrello, M = w.WM.model;
+        check('[pp] matrix: 6 rows × 5 subphases', d.querySelectorAll('.wm-pp-btn').length === 30);
+        check('[pp] workload matrix unchanged: 4 × 5 inputs', d.querySelectorAll('input.wm-num').length === 20);
+        check('[pp] selected cells are marked', btn(d, 's6', 'f10').getAttribute('aria-pressed') === 'true' && btn(d, 's9', 'f10').getAttribute('aria-pressed') === 'false');
+        check('[pp] read-only distribution 50% / 100% / –', share(d, 's6') === '50%' && share(d, 's5') === '100%' && share(d, 's9') === '–', share(d, 's6') + share(d, 's5') + share(d, 's9'));
+        check('[pp] unassigned stage with hours is warned', !!d.querySelector('[data-warn="unmapped"]'));
+        check('[pp] missing work label is warned', !!d.querySelector('[data-warn="noLabel"]'));
+        check('[pp] no percentage or hour inputs in Phase Planning', !d.querySelector('.wm-pp input'));
+        // select a third subphase for Ontwerp: other selections stay
+        btn(d, 's6', 'f12').click();
+        check('[pp] clicking an unselected cell selects it, others stay', btn(d, 's6', 'f12').getAttribute('aria-pressed') === 'true' && btn(d, 's6', 'f10').getAttribute('aria-pressed') === 'true');
+        check('[pp] distribution updates immediately: 33,3%', share(d, 's6') === '33,3%', share(d, 's6'));
+        // assign the unassigned stage
+        btn(d, 's9', 'f12').click();
+        check('[pp] warning disappears after assigning', !d.querySelector('[data-warn="unmapped"]'));
+        // deselect one subphase of Productie
+        btn(d, 's8', 'f11').click();
+        check('[pp] clicking a selected cell deselects only that cell', btn(d, 's8', 'f11').getAttribute('aria-pressed') === 'false' && btn(d, 's8', 'f12').getAttribute('aria-pressed') === 'true');
+        return wait(1800).then(function () {
+          saved = t.rawGet('card', M.CARD_KEY);
+          check('[pp] saved to Trello', JSON.stringify(saved.m.s.s6) === '["f10","f11","f12"]' && JSON.stringify(saved.m.s.s8) === '["f12"]' && JSON.stringify(saved.m.s.s9) === '["f12"]', JSON.stringify(saved.m));
+          check('[pp] estimates untouched', saved.e.p1.s6 === 8 && saved.e.p3.s8 === 16);
+          check('[pp] no percentages or hours stored', JSON.stringify(saved.m).indexOf('.') < 0 && !saved.a);
+          check('[pp] status says saved', /Opgeslagen/.test(d.getElementById('wm-status').textContent), d.getElementById('wm-status').textContent);
+        });
+      }).then(function () {
+        return loadFrame('preview-section.html?card=1&data=' + encodeURIComponent(JSON.stringify(saved)));
+      }).then(function (w) {
+        var d = w.document, t = w.mockTrello, M = w.WM.model;
+        check('[pp] persisted after reopening', btn(d, 's6', 'f12').getAttribute('aria-pressed') === 'true' && share(d, 's6') === '33,3%');
+        var clear = Array.prototype.filter.call(d.querySelectorAll('.wm-pp button'), function (b) { return /Fasering wissen/.test(b.textContent); })[0];
+        clear.click();
+        check('[pp] clear all: no cell selected', !d.querySelector('.wm-pp-btn[aria-pressed="true"]'));
+        return wait(1800).then(function () {
+          var s = t.rawGet('card', M.CARD_KEY);
+          check('[pp] cleared in storage, estimates kept', !s.m && s.e.p1.s6 === 8, JSON.stringify(s.m));
+        });
+      }).then(function () {
+        return loadFrame('preview-section.html?card=1&readonly=1');
+      }).then(function (w) {
+        var d = w.document;
+        check('[pp] read-only users cannot toggle', Array.prototype.every.call(d.querySelectorAll('.wm-pp-btn'), function (b) { return b.disabled; }));
+        return loadFrame('preview-section.html?card=3');
+      }).then(function (w) {
+        check('[pp] migration conflict shown on the card', /handmatige toewijzing uit Capaciteitsplanning/.test(w.document.body.textContent));
+        return loadFrame('preview-board.html?tab=planning');
+      }).then(function (w) {
+        var d = w.document, t = w.mockTrello, M = w.WM.model;
+        var btnMig = Array.prototype.filter.call(d.querySelectorAll('.wm-list-table .wm-btn-small'), function (b) { return b.textContent === 'Migreren'; })[0];
+        check('[mig] Migreren button for the conflicting card', !!btnMig);
+        btnMig.click();
+        return wait(100).then(function () {
+          check('[mig] dialog compares legacy and new calculation', d.querySelectorAll('.wm-editor .wm-calc-table').length === 2 && !!d.querySelector('.wm-cell-diff'));
+          var adopt = Array.prototype.filter.call(d.querySelectorAll('.wm-editor button'), function (b) { return b.textContent === 'Nieuwe berekening overnemen'; })[0];
+          adopt.click();
+          return wait(800);
+        }).then(function () {
+          var id = w.mockTrello.cardList[2].id;
+          var s = t.rawGet(id, M.CARD_KEY);
+          check('[mig] adopting removes the legacy allocation', !s.a && !!s.m && s.e.p3.s8 === 60, JSON.stringify(s));
+          check('[mig] confirmation shown', /overgenomen/.test(d.querySelector('.wm-editor').textContent));
+          check('[mig] migration note gone', !/oude handmatige toewijzing\. Kies per kaart/.test(d.body.textContent));
+        });
+      });
+    }
+
     f.addEventListener('load', function first() {
       f.removeEventListener('load', first);
       var w = f.contentWindow, d = w.document;
@@ -200,7 +276,7 @@
       }).then(function () {
         check('concurrent change is not overwritten', stored().e.p1.s6 === 9);
         check('conflict is reported', /door iemand anders gewijzigd/.test(d.getElementById('wm-status').textContent), d.getElementById('wm-status').textContent);
-      }).then(fillTests).catch(function (e) {
+      }).then(fillTests).then(ppTests).catch(function (e) {
         check('no exception', false, String(e && e.stack || e));
       }).then(function () {
         var failed = results.filter(function (r) { return !r.ok; });

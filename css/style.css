@@ -451,3 +451,42 @@ input:disabled { cursor: not-allowed; }
   color: var(--wm-subtle); font-size: 12px; font-weight: 500;
 }
 .wm-btn-mini:hover:not(:disabled) { background: var(--wm-hover); color: var(--wm-text); filter: none; }
+
+/* ------------------------------------------------------ phase planning */
+
+/* Compact stage × subphase selection matrix on the back of the card. */
+.wm-pp { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--wm-border); }
+.wm-pp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.wm-pp-title { font-size: 14px; }
+.wm-pp-table { table-layout: fixed; }
+.wm-pp-table .wm-col-person { width: 30%; }
+.wm-pp-table th, .wm-pp-table td { padding: 2px 6px; }
+.wm-pp-table thead th.wm-num-col { width: 12%; }
+.wm-pp-cell { padding: 2px !important; text-align: center; }
+.wm-pp-btn {
+  width: 100%; height: 24px; min-width: 28px; padding: 0;
+  border: 1px solid var(--wm-border); border-radius: 3px;
+  background: var(--wm-bg); color: var(--wm-accent-text);
+  font: inherit; font-weight: 700; line-height: 22px; cursor: pointer;
+}
+.wm-pp-btn:hover:not(:disabled) { border-color: var(--wm-accent); background: var(--wm-selected); }
+.wm-pp-btn[aria-pressed="true"] { background: var(--wm-accent); border-color: var(--wm-accent); }
+.wm-pp-btn[aria-pressed="true"]:hover:not(:disabled) { background: var(--wm-accent-hover); }
+.wm-pp-btn:disabled { cursor: default; }
+.wm-pp-btn:disabled:not([aria-pressed="true"]) { background: transparent; }
+.wm-pp-milestone .wm-person { font-style: italic; }
+.wm-pp-share { color: var(--wm-subtle); }
+.wm-pp-labels { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 8px 0 4px; }
+.wm-pp-warnings { list-style: none; margin: 6px 0; padding: 6px 10px; border-radius: 3px; background: var(--wm-warn-bg); color: var(--wm-warn-text); font-size: 12px; line-height: 16px; }
+.wm-pp-warnings li + li { margin-top: 2px; }
+.wm-pp-stages { margin: 6px 0 10px; font-size: 13px; }
+@media (forced-colors: active) {
+  .wm-pp-btn[aria-pressed="true"] { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+}
+
+/* Capacity Planning: allocation source and migration comparison. */
+.wm-chip-info { background: var(--wm-info-bg); color: var(--wm-info-text); }
+.wm-cell-diff { background: var(--wm-warn-bg); color: var(--wm-warn-text); font-weight: 600; }
+.wm-calc-table { margin-bottom: 8px; }
+.wm-migrate-actions { margin: 12px 0 4px; }
+.wm-drill-stage { white-space: nowrap; }

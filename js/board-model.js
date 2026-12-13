@@ -3,7 +3,12 @@
  * card records, filters, workload aggregation, allocation status and capacity.
  *
  * Workload estimates (card "e") are the source of truth for remaining work.
- * Allocations (card "a") only schedule that work over project subphases.
+ * They are scheduled over project subphases in one of two ways per card:
+ *  - Phase Planning (card "m"): each development stage is mapped to one or
+ *    more subphases and its remaining hours are split equally over them;
+ *  - legacy allocation (card "a" and work labels), used by cards that have no
+ *    Phase Planning yet, and – until the user decides – by cards that have
+ *    both (a migration conflict). Hours are never counted twice.
  */
 (function (root, factory) {
   'use strict';
@@ -113,13 +118,13 @@
   /* ------------------------------------------------------------ filters */
 
   function emptyFilter() {
-    return { lists: [], labels: [], labelMode: 'or', people: [], resp: [], del: [], stages: [], kind: 'all', status: [] };
+    return { lists: [], labels: [], labelMode: 'or', people: [], resp: [], del: [], stages: [], kind: 'all', status: [], phases: [] };
   }
 
   function normalizeFilter(f) {
     var out = emptyFilter();
     if (!M.isObj(f)) return out;
-    ['lists', 'labels', 'people', 'resp', 'del', 'stages', 'status'].forEach(function (k) {
+    ['lists', 'labels', 'people', 'resp', 'del', 'stages', 'status', 'phases'].forEach(function (k) {
       if (Array.isArray(f[k])) out[k] = f[k].filter(function (x) { return typeof x === 'string'; });
     });
     out.labelMode = f.labelMode === 'and' ? 'and' : 'or';
@@ -176,8 +181,11 @@
     var res = {
       cards: [], matrix: {}, byPerson: {}, byStage: {},
       total: 0, internal: 0, external: 0,
-      noEstimate: [], incomplete: [], missing: 0
+      noEstimate: [], incomplete: [], missing: 0,
+      phaseAlloc: null
     };
+    var selPhases = f.phases.length ? f.phases : null;
+    var palloc = 0, legacySkipped = 0;
     var ps = M.people(cfg), ss = M.stages(cfg);
     ps.forEach(function (p) {
       res.matrix[p.id] = {};
@@ -188,9 +196,15 @@
 
     recs.forEach(function (rec) {
       if (!cardMatches(rec, f)) return;
+      if (selPhases && !intersects(assignedPhases(cfg, rec), selPhases)) return;
       var sum = M.summarize(cfg, rec.data, cf);
       if (f.status.length && f.status.indexOf(sum.status) < 0) return;
       res.cards.push({ rec: rec, sum: sum });
+      if (selPhases) {
+        var pa = allocatedIn(cfg, rec, selPhases, cf);
+        palloc += pa.hours;
+        if (pa.legacySkipped) legacySkipped++;
+      }
       if (sum.status === 'none') res.noEstimate.push(rec);
       if (sum.status === 'incomplete') res.incomplete.push({ rec: rec, missing: sum.missing });
       res.total += M.toCents(sum.total);
@@ -221,9 +235,42 @@
     res.total = M.fromCents(res.total);
     res.internal = M.fromCents(res.internal);
     res.external = M.fromCents(res.external);
+    if (selPhases) res.phaseAlloc = { hours: M.clean(palloc), legacySkipped: legacySkipped };
     res.filter = f;
     res.cellFilter = cf;
     return res;
+  }
+
+  function personPasses(p, cf) {
+    if (cf.people && !cf.people[p.id]) return false;
+    if (cf.kind === 'int' && p.x) return false;
+    if (cf.kind === 'ext' && !p.x) return false;
+    return true;
+  }
+
+  /*
+   * Workload of one card actually allocated to the given subphases, for the
+   * people (and, with Phase Planning, the stages) of a cell filter. Legacy
+   * allocations are per person, not per stage: with a stage filter they
+   * cannot be attributed and are left out (reported as legacySkipped).
+   */
+  function allocatedIn(cfg, rec, fids, cf) {
+    var hours = 0, skipped = false;
+    M.people(cfg).forEach(function (p) {
+      if (!personPasses(p, cf)) return;
+      var st = allocState(cfg, rec, p.id);
+      if (st.parts) {
+        st.parts.forEach(function (x) {
+          if (fids.indexOf(x.fid) >= 0 && (!cf.stages || cf.stages[x.sid])) hours += x.hours;
+        });
+      } else {
+        fids.forEach(function (fid) {
+          if (!(st.alloc[fid] > 0)) return;
+          if (cf.stages) skipped = true; else hours += st.alloc[fid];
+        });
+      }
+    });
+    return { hours: M.clean(hours), legacySkipped: skipped };
   }
 
   /* Distinct responsibility / delivery values on the board, for filter options. */
@@ -234,6 +281,174 @@
       r[key].forEach(function (v) { if (!seen[v]) { seen[v] = true; out.push(v); } });
     });
     return out.sort(function (a, b) { return a.localeCompare(b); });
+  }
+
+  /* ------------------------------------------------------ phase planning */
+
+  /* Selected subphases of a stage that exist in the configuration (active or removed), in configuration order. */
+  function stageSubphases(cfg, card, sid) {
+    var sel = M.getMap(card, sid);
+    if (!sel.length) return [];
+    return cfg.phases.filter(function (f) { return sel.indexOf(f.id) >= 0; }).map(function (f) { return f.id; });
+  }
+
+  /* A card uses Phase Planning as soon as one workload stage is mapped. */
+  function usesPhasePlanning(cfg, card) {
+    return M.stages(cfg).some(function (s) { return stageSubphases(cfg, card, s.id).length > 0; });
+  }
+
+  function hasLegacyAlloc(card) { return !!(card.a && Object.keys(card.a.p).length); }
+
+  /*
+   * Allocation source of a card:
+   *   'legacy'   no Phase Planning: work labels and manual allocations (as before)
+   *   'phase'    Phase Planning only: calculated exclusively from the mappings
+   *   'migrate'  Phase Planning and a legacy manual allocation, undecided:
+   *              the legacy allocation stays in use and the conflict is shown
+   *   'kept'     the user chose to keep the legacy allocation for now
+   */
+  function allocSource(cfg, card) {
+    if (!usesPhasePlanning(cfg, card)) return 'legacy';
+    if (!hasLegacyAlloc(card)) return 'phase';
+    return M.keepLegacy(card) ? 'kept' : 'migrate';
+  }
+
+  /* Read-only distribution of a stage: 1 / number of selected subphases (null = unassigned). */
+  function stageShare(cfg, card, sid) {
+    var n = stageSubphases(cfg, card, sid).length;
+    return n ? 1 / n : null;
+  }
+
+  /*
+   * Phase Planning allocation of one person on one card. Each stage's
+   * remaining hours are split equally over its selected subphases, separately
+   * per person and per stage. Shares are kept unrounded (8 h over 3 subphases
+   * = 2.666… h each) so nothing is lost or duplicated; only the display rounds.
+   * Stages with remaining hours but no subphase are reported as unmapped.
+   */
+  function phaseAlloc(cfg, card, pid) {
+    var out = { alloc: {}, parts: [], unmapped: [], allocated: 0, unallocated: 0 };
+    var a = 0, u = 0;
+    M.stages(cfg).forEach(function (s) {
+      var v = M.getCell(card, pid, s.id);
+      if (typeof v !== 'number' || v <= 0) return;
+      var fids = stageSubphases(cfg, card, s.id);
+      if (!fids.length) {
+        out.unmapped.push({ sid: s.id, hours: v });
+        u += M.toCents(v);
+        return;
+      }
+      var share = v / fids.length;
+      fids.forEach(function (fid) {
+        out.parts.push({ sid: s.id, fid: fid, hours: share, share: 1 / fids.length });
+        out.alloc[fid] = (out.alloc[fid] || 0) + share;
+      });
+      a += M.toCents(v);
+    });
+    out.allocated = M.fromCents(a);
+    out.unallocated = M.fromCents(u);
+    return out;
+  }
+
+  /* Remaining hours of a stage on a card (all active people, known part). */
+  function stageRemaining(cfg, card, sid) {
+    var c = 0;
+    M.people(cfg).forEach(function (p) {
+      var v = M.getCell(card, p.id, sid);
+      if (typeof v === 'number') c += M.toCents(v);
+    });
+    return M.fromCents(c);
+  }
+
+  /* Subphases the card's workload is actually assigned to (Phase Planning mappings or legacy allocation). */
+  function assignedPhases(cfg, rec) {
+    var seen = Object.create(null), out = [];
+    function add(fid) { if (!seen[fid]) { seen[fid] = true; out.push(fid); } }
+    if (allocSource(cfg, rec.data) === 'phase') {
+      M.stages(cfg).forEach(function (s) { stageSubphases(cfg, rec.data, s.id).forEach(add); });
+    } else {
+      M.people(cfg).forEach(function (p) {
+        var st = allocState(cfg, rec, p.id);
+        Object.keys(st.alloc).forEach(function (fid) { if (st.alloc[fid] > 0) add(fid); });
+      });
+    }
+    return out;
+  }
+
+  /*
+   * Delivery subphase from the configured custom field ("4.1" or "Werk 4.1").
+   * Returns { fid, text }: fid is null when the value matches no subphase.
+   * null when delivery is not configured as a custom field or is empty.
+   */
+  function deliveryPhase(cfg, rec) {
+    if (cfg.del.src !== 'field' || !rec.del.length) return null;
+    var v = normLabel(rec.del[0]);
+    var prefix = normLabel(cfg.lp);
+    var f = M.phases(cfg).filter(function (ph) {
+      var n = normLabel(ph.n);
+      return v === n || (prefix && v === prefix + ' ' + n);
+    })[0];
+    return { fid: f ? f.id : null, text: rec.del[0] };
+  }
+
+  /*
+   * Everything the card's Phase Planning matrix shows besides the selection:
+   * rows (stage, selected subphases, remaining hours, share), the work labels
+   * required by the selection and warnings. Warnings never block saving and
+   * nothing on the card (labels, custom fields) is ever changed.
+   * Warning codes:
+   *   noLabel        a selected subphase has no work label on the card
+   *   labelUnmapped  a work label has no development stage mapped to it
+   *   afterDelivery  a stage is planned after the delivery subphase
+   *   deliveryUnknown the delivery value matches no subphase
+   *   unmapped       a stage has remaining hours but no subphase
+   *   order          an earlier stage starts after a later stage ends
+   *   removedPhase   a stage is mapped to a removed subphase
+   */
+  function phaseCheck(cfg, rec) {
+    var card = rec.data;
+    var order = Object.create(null);
+    cfg.phases.forEach(function (f, i) { order[f.id] = i; });
+    var active = M.idSet(M.phases(cfg));
+    var rows = M.planStages(cfg).map(function (s) {
+      var fids = stageSubphases(cfg, card, s.id);
+      return { stage: s, fids: fids, share: fids.length ? 1 / fids.length : null, hours: s.ms ? 0 : stageRemaining(cfg, card, s.id) };
+    });
+    var used = Object.create(null);
+    rows.forEach(function (r) { r.fids.forEach(function (fid) { used[fid] = true; }); });
+    var any = rows.some(function (r) { return r.fids.length; });
+    var required = M.phases(cfg).filter(function (f) { return used[f.id]; }).map(function (f) {
+      return { fid: f.id, present: rec.phases.indexOf(f.id) >= 0 };
+    });
+    var w = [];
+    required.forEach(function (r) { if (!r.present) w.push({ k: 'noLabel', fid: r.fid }); });
+    if (any) rec.phases.forEach(function (fid) { if (!used[fid]) w.push({ k: 'labelUnmapped', fid: fid }); });
+    var del = deliveryPhase(cfg, rec);
+    if (del && !del.fid && any) w.push({ k: 'deliveryUnknown', text: del.text });
+    if (del && del.fid) {
+      rows.forEach(function (r) {
+        var late = r.fids.filter(function (fid) { return order[fid] > order[del.fid]; });
+        if (late.length) w.push({ k: 'afterDelivery', sid: r.stage.id, fids: late, del: del.fid });
+      });
+    }
+    if (any) {
+      rows.forEach(function (r) {
+        if (!r.stage.ms && r.hours > 0 && !r.fids.length) w.push({ k: 'unmapped', sid: r.stage.id, hours: r.hours });
+      });
+    }
+    var mapped = rows.filter(function (r) { return r.fids.length; });
+    function first(r) { return Math.min.apply(null, r.fids.map(function (fid) { return order[fid]; })); }
+    function last(r) { return Math.max.apply(null, r.fids.map(function (fid) { return order[fid]; })); }
+    for (var i = 0; i < mapped.length; i++) {
+      for (var j = i + 1; j < mapped.length; j++) {
+        // Overlap is fine; an earlier stage that only starts after a later one has ended is not.
+        if (first(mapped[i]) > last(mapped[j])) w.push({ k: 'order', sid: mapped[i].stage.id, after: mapped[j].stage.id });
+      }
+    }
+    rows.forEach(function (r) {
+      r.fids.forEach(function (fid) { if (!active[fid]) w.push({ k: 'removedPhase', sid: r.stage.id, fid: fid }); });
+    });
+    return { rows: rows, required: required, warnings: w, any: any, delivery: del, source: allocSource(cfg, card) };
   }
 
   /* ---------------------------------------------------------- allocation */
@@ -264,6 +479,42 @@
    * Allocated hours are never adjusted here – only reported.
    */
   function allocState(cfg, rec, pid) {
+    var src = allocSource(cfg, rec.data);
+    if (src === 'phase') return phaseState(cfg, rec, pid);
+    var st = legacyState(cfg, rec, pid);
+    st.source = src;
+    if (src !== 'legacy') {
+      // For comparison only (migration); the legacy numbers stay in use.
+      st.phase = phaseAlloc(cfg, rec.data, pid);
+      if (src === 'migrate' && st.type === 'manual') { st.legacyStatus = st.status; st.status = 'migrate'; }
+    }
+    return st;
+  }
+
+  /*
+   * Phase Planning state of a person: calculated exclusively from the stage
+   * mappings and the equal distribution rule.
+   *   'phase'    every stage with remaining hours is mapped
+   *   'phaseun'  some remaining hours belong to a stage without subphase
+   */
+  function phaseState(cfg, rec, pid) {
+    var rem = personRemaining(cfg, rec.data, pid);
+    var pa = phaseAlloc(cfg, rec.data, pid);
+    var activePhases = M.idSet(M.phases(cfg));
+    var R = M.toCents(rem.hours);
+    return {
+      pid: pid, remaining: rem.hours, incomplete: rem.missing > 0 && rem.filled > 0,
+      noEstimate: rem.filled === 0, applicable: rec.phases.slice(),
+      alloc: pa.alloc, allocated: pa.allocated, unallocated: pa.unallocated,
+      parts: pa.parts, unmapped: pa.unmapped,
+      type: R ? 'phase' : 'none', source: 'phase',
+      status: !R ? 'none' : (pa.unallocated > 0 ? 'phaseun' : 'phase'),
+      basis: null, labelGone: [],
+      removed: Object.keys(pa.alloc).filter(function (fid) { return !activePhases[fid]; })
+    };
+  }
+
+  function legacyState(cfg, rec, pid) {
     var rem = personRemaining(cfg, rec.data, pid);
     var R = M.toCents(rem.hours);
     var L = rec.phases;
@@ -308,15 +559,15 @@
     return st;
   }
 
-  var CONFIRMED = { ok: 1, auto: 1, none: 1 };
+  var CONFIRMED = { ok: 1, auto: 1, none: 1, phase: 1 };
   function isConfirmed(status) { return !!CONFIRMED[status]; }
 
   /* Worst status on a card, for the task list. */
-  var SEVERITY = ['none', 'ok', 'auto', 'partial', 'multi', 'nolabel', 'label', 'changed', 'conflict'];
+  var SEVERITY = ['none', 'ok', 'auto', 'phase', 'partial', 'phaseun', 'multi', 'nolabel', 'label', 'changed', 'migrate', 'conflict'];
   function worst(a, b) { return SEVERITY.indexOf(a) >= SEVERITY.indexOf(b) ? a : b; }
 
   function cardAllocation(cfg, rec, personFilter) {
-    var out = { persons: [], remaining: 0, allocated: 0, unallocated: 0, status: 'none' };
+    var out = { persons: [], remaining: 0, allocated: 0, unallocated: 0, status: 'none', source: allocSource(cfg, rec.data) };
     var r = 0, a = 0, u = 0;
     M.people(cfg).forEach(function (p) {
       if (personFilter && !personFilter(p)) return;
@@ -348,7 +599,7 @@
       return true;
     });
     var fs = M.phases(cfg);
-    var res = { people: ps, phases: fs, planned: {}, unallocated: {}, contrib: [], cards: [], issues: 0, statusCount: {} };
+    var res = { people: ps, phases: fs, planned: {}, unallocated: {}, contrib: [], cards: [], issues: 0, statusCount: {}, migrate: 0 };
     var planned = {}, unal = {};
     ps.forEach(function (p) {
       planned[p.id] = {};
@@ -362,23 +613,42 @@
       var ca = cardAllocation(cfg, rec, function (p) { return allowed[p.id]; });
       if (!ca.persons.length) return;
       res.cards.push({ rec: rec, alloc: ca });
+      if (ca.source === 'migrate') res.migrate++;
+      // Planned hours are summed unrounded (equal shares such as 1/3 h); only the display rounds.
+      function addPlanned(pid, fid, hours) {
+        if (planned[pid][fid] !== undefined) planned[pid][fid] += hours;
+        else planned[pid]._removed += hours;
+      }
       ca.persons.forEach(function (st) {
         res.statusCount[st.status] = (res.statusCount[st.status] || 0) + 1;
         if (!isConfirmed(st.status)) res.issues++;
-        Object.keys(st.alloc).forEach(function (fid) {
-          if (planned[st.pid][fid] !== undefined) planned[st.pid][fid] += M.toCents(st.alloc[fid]);
-          else planned[st.pid]._removed += M.toCents(st.alloc[fid]);
-          res.contrib.push({ rec: rec, pid: st.pid, fid: fid, hours: st.alloc[fid], type: st.type, status: st.status, st: st });
-        });
+        if (st.parts) {
+          st.parts.forEach(function (x) {
+            addPlanned(st.pid, x.fid, x.hours);
+            res.contrib.push({ rec: rec, pid: st.pid, fid: x.fid, sid: x.sid, share: x.share, hours: x.hours, type: 'phase', status: st.status, st: st });
+          });
+        } else {
+          Object.keys(st.alloc).forEach(function (fid) {
+            addPlanned(st.pid, fid, st.alloc[fid]);
+            res.contrib.push({ rec: rec, pid: st.pid, fid: fid, hours: st.alloc[fid], type: st.type, status: st.status, st: st });
+          });
+        }
         if (st.unallocated > 0) {
           unal[st.pid] += M.toCents(st.unallocated);
-          res.contrib.push({ rec: rec, pid: st.pid, fid: '', hours: st.unallocated, type: 'unallocated', status: st.status, st: st });
+          if (st.unmapped) {
+            st.unmapped.forEach(function (x) {
+              res.contrib.push({ rec: rec, pid: st.pid, fid: '', sid: x.sid, hours: x.hours, type: 'unallocated', status: st.status, st: st });
+            });
+          } else {
+            res.contrib.push({ rec: rec, pid: st.pid, fid: '', hours: st.unallocated, type: 'unallocated', status: st.status, st: st });
+          }
         }
       });
     });
     ps.forEach(function (p) {
       res.planned[p.id] = {};
-      Object.keys(planned[p.id]).forEach(function (k) { res.planned[p.id][k] = M.fromCents(planned[p.id][k]); });
+      // Kept unrounded: totals are cleaned after summing, the display rounds.
+      Object.keys(planned[p.id]).forEach(function (k) { res.planned[p.id][k] = planned[p.id][k]; });
       res.unallocated[p.id] = M.fromCents(unal[p.id]);
     });
     res.filter = f;
@@ -393,25 +663,28 @@
     var C = row && M.has(row, fid) ? row[fid] : null;
     var P = plannedHours || 0;
     if (C === null) return { cap: null, planned: P, balance: null, pct: null, over: false };
-    var bal = M.fromCents(M.toCents(C) - M.toCents(P));
+    var bal = M.clean(C - P);
     var pct = C > 0 ? P / C : (P > 0 ? Infinity : 0);
     return { cap: C, planned: P, balance: bal, pct: pct, over: M.toCents(P) > M.toCents(C) };
   }
 
   /* Sum several balances (row/column totals). Capacity is "unknown" if no cell has one. */
   function sumBalances(list) {
+    // Unrounded sums: rounding the cells first would let rounding differences change the totals.
     var C = 0, P = 0, known = false, plannedKnown = 0;
     list.forEach(function (b) {
-      P += M.toCents(b.planned);
-      if (b.cap !== null) { known = true; C += M.toCents(b.cap); plannedKnown += M.toCents(b.planned); }
+      P += b.planned || 0;
+      if (b.cap !== null) { known = true; C += b.cap; plannedKnown += b.planned || 0; }
     });
-    if (!known) return { cap: null, planned: M.fromCents(P), balance: null, pct: null, over: false, partial: false };
+    P = M.clean(P); C = M.clean(C); plannedKnown = M.clean(plannedKnown);
+    if (!known) return { cap: null, planned: P, balance: null, pct: null, over: false, partial: false };
     var partial = list.some(function (b) { return b.cap === null && b.planned > 0; });
+    var bal = M.clean(C - plannedKnown);
     return {
-      cap: M.fromCents(C), planned: M.fromCents(P),
-      balance: M.fromCents(C - plannedKnown),
+      cap: C, planned: P,
+      balance: bal,
       pct: C > 0 ? plannedKnown / C : (plannedKnown > 0 ? Infinity : 0),
-      over: plannedKnown > C, partial: partial
+      over: M.toCents(plannedKnown) > M.toCents(C), partial: partial
     };
   }
 
@@ -474,7 +747,8 @@
    * Reports data that would lose its (active) reference so settings can warn.
    */
   function configImpact(oldCfg, newCfg, recs) {
-    var out = { estimates: 0, allocations: 0, labelLost: 0, cards: 0 };
+    var out = { estimates: 0, allocations: 0, labelLost: 0, mappings: 0, cards: 0 };
+    var stOld = M.idSet(M.planStages(oldCfg)), stNew = M.idSet(M.planStages(newCfg));
     var pNew = M.idSet(M.people(newCfg)), sNew = M.idSet(M.stages(newCfg)), fNew = M.idSet(M.phases(newCfg));
     var pOld = M.idSet(M.people(oldCfg)), sOld = M.idSet(M.stages(oldCfg)), fOld = M.idSet(M.phases(oldCfg));
     recs.forEach(function (rec) {
@@ -496,6 +770,13 @@
           });
         });
       }
+      if (d.m) {
+        Object.keys(d.m.s).forEach(function (sid) {
+          d.m.s[sid].forEach(function (fid) {
+            if (stOld[sid] && fOld[fid] && (!stNew[sid] || !fNew[fid])) { out.mappings++; hit = true; }
+          });
+        });
+      }
       if (hit) out.cards++;
     });
     return out;
@@ -511,8 +792,10 @@
         if (d.a && d.a.p[id]) c += 1;
       } else if (kind === 'stages') {
         Object.keys(d.e).forEach(function (pid) { if (M.has(d.e[pid], id)) c++; });
-      } else if (kind === 'phases' && d.a) {
-        Object.keys(d.a.p).forEach(function (pid) { if (d.a.p[pid].h[id] > 0) c++; });
+        c += M.getMap(d, id).length;
+      } else if (kind === 'phases') {
+        if (d.a) Object.keys(d.a.p).forEach(function (pid) { if (d.a.p[pid].h[id] > 0) c++; });
+        if (d.m) Object.keys(d.m.s).forEach(function (sid) { if (d.m.s[sid].indexOf(id) >= 0) c++; });
       }
       if (c) { n += c; cards++; }
     });
@@ -531,6 +814,16 @@
     aggregate: aggregate,
     distinct: distinct,
     personRemaining: personRemaining,
+    stageSubphases: stageSubphases,
+    usesPhasePlanning: usesPhasePlanning,
+    allocSource: allocSource,
+    stageShare: stageShare,
+    phaseAlloc: phaseAlloc,
+    stageRemaining: stageRemaining,
+    assignedPhases: assignedPhases,
+    allocatedIn: allocatedIn,
+    deliveryPhase: deliveryPhase,
+    phaseCheck: phaseCheck,
     allocState: allocState,
     isConfirmed: isConfirmed,
     cardAllocation: cardAllocation,

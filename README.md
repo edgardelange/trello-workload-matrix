@@ -9,16 +9,21 @@ remaining work** of tasks.
 The Power-Up has three separate views:
 
 1. **Workload Matrix** (*Werklastmatrix*), on the back of each card: an
-   editable person × development-stage matrix of estimated remaining hours.
+   editable person × development-stage matrix of estimated remaining hours,
+   with the compact **Phase Planning** (*Fasering*) matrix below it, which
+   links each development stage to one or more project subphases.
 2. **Workload Overview** (*Werklastoverzicht*), board level: aggregated
    remaining workload with filters, charts, task breakdown and CSV export.
 3. **Capacity Planning** (*Capaciteitsplanning*), board level: schedules the
    remaining workload over project subphases and compares it with the
    available capacity per person.
 
-**Estimation and scheduling are separate.** The card matrix is the source of
-truth for remaining work. It has no subphases, scheduling or capacity.
-Allocating work to subphases happens only in Capacity Planning.
+**Estimation and scheduling are separate.** The workload matrix is the source
+of truth for remaining work. The Phase Planning matrix only records *which*
+subphases each development stage belongs to. The remaining hours are then
+split equally over those subphases automatically. Nobody enters hours,
+percentages or capacity on the card. Capacity Planning shows the result next
+to the available capacity.
 
 - Static HTML, CSS and JavaScript on GitHub Pages, with no server, database or
   build step.
@@ -38,6 +43,7 @@ credentials. Test and preview data is fictional.
 - [Architecture](#architecture)
 - [Data model](#data-model)
 - [Estimates versus allocations](#estimates-versus-allocations)
+- [Phase Planning](#phase-planning)
 - [Installation](#installation): GitHub Pages, Trello registration, capabilities
 - [Configuration](#configuration)
 - [Usage](#usage): card matrix, Workload Overview, Capacity Planning, CSV
@@ -88,14 +94,18 @@ Labels, lists and custom fields also come from the client library. See
 | Scope (shared) | Key | Content |
 |---|---|---|
 | board | `wmc` | configuration (people, stages, subphases, label mapping, hours/day, sources, lists, language) **+** available capacity `cap` |
-| card | `wmd` | `e`: workload estimates · `a`: scheduling allocations (separately versioned) |
+| card | `wmd` | `e`: workload estimates · `m`: Phase Planning (stage → subphases, versioned) · `a`: legacy scheduling allocations (versioned) |
 
 - People (`p…`), development stages (`s…`) and subphases (`f…`) have **stable
   ids**. Data refers to ids, never to names or positions, so renaming and
   reordering never lose data.
 - Estimates are **sparse**. A missing cell means *no estimate yet*, `0` means
   *no work remains*, and `"na"` means *explicitly not applicable*.
-- Totals are never stored, only calculated.
+- Totals are never stored, only calculated. Phase Planning stores only the
+  selected subphase ids per stage. Percentages and allocated hours are always
+  calculated.
+- Milestones (such as *Deploy to customer*) are development stages flagged
+  `ms: 1`. They are Phase Planning rows only, never workload columns.
 - Removing a person, stage or subphase is a **soft delete**. Its data is kept
   and it can be restored.
 
@@ -104,14 +114,24 @@ Full details, examples and limits are in
 
 ## Estimates versus allocations
 
-| | Workload estimate | Scheduling allocation |
-|---|---|---|
-| Question | *How many person-hours remain?* | *In which subphase will they be done?* |
-| Granularity | person × development stage | person × project subphase |
-| Edited in | card matrix (back of card) | Capacity Planning only |
-| Stored in | card `wmd.e` | card `wmd.a` (own version) |
+| | Workload estimate | Phase Planning | Legacy allocation |
+|---|---|---|---|
+| Question | *How many person-hours remain?* | *In which subphases is each stage done?* | *How many hours per subphase?* (manual) |
+| Granularity | person × development stage | development stage × subphases | person × project subphase |
+| Edited in | card matrix | Phase Planning matrix (back of card) | Capacity Planning allocation editor |
+| Stored in | card `wmd.e` | card `wmd.m` (ids only) | card `wmd.a` |
 
-Allocation rules:
+Each card has exactly **one allocation source**, so hours are never counted
+twice:
+
+| Card has | Source | Effect |
+|---|---|---|
+| no Phase Planning | *Werklabels* (legacy) | the rules below, unchanged |
+| Phase Planning, no manual allocation | *Fasering* | calculated **only** from the mappings |
+| Phase Planning **and** a manual allocation | *Migratie* | the legacy allocation keeps counting, and the conflict is flagged until the user chooses |
+| … and the user chose *Oude toewijzing behouden* | *Oud behouden* | the legacy allocation counts until the user adopts the new calculation |
+
+Legacy allocation rules (cards without Phase Planning):
 
 - A card with **exactly one** recognised work label (e.g. `Werk 3.3`) is
   allocated to that subphase **automatically**.
@@ -127,6 +147,56 @@ Allocation rules:
   verwijderd*). Nothing is deleted because of label changes.
 - The allocated total per person can never be saved above the remaining
   estimate.
+
+## Phase Planning
+
+**Rule (fixed, cannot be overridden):** allocated hours per subphase =
+remaining hours ÷ number of selected subphases. This applies separately to
+each person and each development stage.
+
+Example: *Ontwerp* → 3.2 and 3.3. Edgar has 8 h left in Ontwerp, Marcel 2 h
+and Kevin 3 h, so the split is 4 + 4, 1 + 1 and 1.5 + 1.5. One subphase gives
+100%, three give ⅓ each, five give 20% each.
+
+- **Precision.** Shares are kept unrounded (10 h over three subphases is
+  3.333… h each) and rounded only for display. Totals are summed before
+  rounding, so the totals per person, subphase and capacity balance always add
+  up to the estimated hours.
+- **Unassigned stages.** A stage with remaining hours but no subphase counts as
+  *Niet toegewezen*, shown per stage.
+- **Overlap is allowed.** Several stages may share a subphase, and stages may
+  overlap.
+- **Live.** Changing an estimate or a mapping changes the planning at once.
+  Nothing calculated is stored.
+- **Milestones.** *Deploy to customer* is a scheduling milestone. It is a row
+  in Phase Planning, has no hours, and is used for the checks below.
+  Admins mark any stage as milestone (*Mijlpaal*) in the settings.
+
+**Checks on the card** (warnings only: they never block saving, and labels and
+custom fields are never changed):
+
+- the required work labels (`Werk 3.2`, …) for the selected subphases, with ✓ or ⚠;
+- a selected subphase without its work label on the card;
+- a work label on the card without any stage mapped to it;
+- a stage (or milestone) planned after the **delivery subphase**. This needs
+  *Opleverfase* configured as a custom field. The value may be `4.1` or
+  `Werk 4.1`;
+- a stage with remaining hours but no subphase;
+- an illogical order: an earlier stage that only starts after a later stage
+  has ended. Overlap is fine.
+
+**Migration of existing planning.** Existing manual allocations are never
+changed silently. A card that gets Phase Planning while it has a manual
+allocation is shown as *Migratie: kies bron*: on the card, in the task list
+and as a note above Capacity Planning. Until a choice is made, the legacy
+allocation counts. *Migreren* opens a side-by-side comparison, with
+differences highlighted:
+
+- **Nieuwe berekening overnemen** removes the card's manual allocation. From
+  then on, only Phase Planning counts.
+- **Oude toewijzing behouden** keeps the legacy allocation (stored as `m.l`)
+  until you adopt the new calculation later. It can still be edited through
+  *Oude toewijzing bewerken*.
 
 ## Installation
 
@@ -170,14 +240,14 @@ Board settings are for admins only (see [permissions](#data-storage-and-permissi
 | Setting | Default | Notes |
 |---|---|---|
 | People and external parties | Edgar, Marcel, Kevin, Extern (external) | rename, reorder, add, mark external, remove (soft) |
-| Development stages | Brainstorm, Ontwerp, Ontwerp Review, Productie, Productie Review | columns of the card matrix |
+| Development stages | Brainstorm, Ontwerp, Ontwerp Review, Productie, Productie Review, *Deploy to customer* (milestone) | columns of the card matrix and rows of Phase Planning; a *Mijlpaal* is a Phase Planning row only. Existing boards get *Deploy to customer* added once, automatically |
 | Project subphases | 3.2, 3.3, 3.4, 4.1, 4.2 | with start/end dates (working days are shown in planning) |
 | Label mapping | automatic: label `Werk <subphase>` | or pick explicit Trello labels per subphase |
 | Work label prefix | `Werk` | used for automatic recognition |
 | Hours per working day | 8 | reference only – capacity is never derived from it |
 | External parties in capacity | off | external workload is shown separately |
 | Responsible | card members | or a custom field (list/text) |
-| Delivery subphase | work labels | or a custom field (list/text) |
+| Delivery subphase | work labels | or a custom field (list/text); the field is needed for the *planned after delivery* check |
 | Task cards | all lists | or only selected lists |
 | Language | Nederlands | English available |
 
@@ -222,6 +292,19 @@ Safety:
   error, and conflicts with other users' changes.
 - **CSV** (section header): exports the card's detailed workload.
 
+### Phase Planning (back of the card, below the matrix)
+
+- Rows: the development stages and milestones. Columns: the subphases.
+- Click a cell to select that subphase for the stage, and click again to
+  deselect it. Other cells are never affected. *Fasering wissen* clears all
+  selections. Stages may stay unassigned.
+- **Rest** shows the stage's remaining hours, and **Verdeling** the read-only
+  automatic share (100%, 50%, 33,3%, …).
+- Below the matrix are the required work labels, the allocation source, and
+  any warnings (see [Phase Planning](#phase-planning)).
+- Selections are saved about a second after the last click. The status line
+  shows *Opslaan… / Opgeslagen* or the error.
+
 **Badge** on the front of the card (only one):
 
 | Badge | Meaning |
@@ -234,8 +317,14 @@ Safety:
 ### Workload Overview (board button *Werklastoverzicht*)
 
 - **Filters:** list, labels (multi-select with **OR / AND**), person,
-  responsible, delivery subphase, development stage, internal/external, and
-  estimate status. Filters are remembered per board in your browser.
+  responsible, delivery subphase, **assigned subphase**, development stage,
+  internal/external, and estimate status. Filters are remembered per board in
+  your browser.
+- **Assigned subphase** filters on where the work is actually scheduled
+  (Phase Planning, or the legacy allocation), not on the labels. An extra tile
+  *Toegewezen aan …* then shows only the hours allocated to the selected
+  subphase(s), next to *Totaal resterend*, which is the full remaining
+  workload of the matching cards.
 - **Label filters:** a card matching several selected labels is counted
   **once**. The total is the full remaining workload of the matching cards. It
   is *not* necessarily the workload scheduled in that subphase, and a notice
@@ -255,7 +344,8 @@ Safety:
 1. **Planned remaining hours** per person × subphase, plus a *Niet toegewezen*
    column, internal and external subtotals and totals. ⚠ marks cells with
    allocations that need attention. **Click a cell** to drill down to the
-   contributing cards, with links and an *Toewijzen* button for each.
+   contributing cards **and development stages** (with the share, e.g.
+   *Ontwerp · 50%*). Unallocated hours are listed per stage.
 2. **Available capacity:** enter, per internal person and subphase, the hours
    still available, taking holidays, other projects and part-time work into
    account. Empty = not configured. The working days × hours/day of each
@@ -266,16 +356,23 @@ Safety:
    shortage reported. External workload and unallocated workload are reported
    separately, so they are not overlooked.
 4. **Tasks and allocation:** cards that need attention (or all cards), with
-   status: *Automatisch, Toegewezen, Verdeling nodig, Geen werklabel, Deels
-   toegewezen, Schatting gewijzigd, Label verwijderd, Conflict*.
-5. **Allocation editor** (*Toewijzen*): per person, distribute the remaining
+   the allocation source (*Fasering, Werklabels, Migratie, Oud behouden*) and
+   status: *Fasering, Deels zonder subfase, Migratie: kies bron, Automatisch,
+   Toegewezen, Verdeling nodig, Geen werklabel, Deels toegewezen, Schatting
+   gewijzigd, Label verwijderd, Conflict*.
+5. **Phase Planning cards** (*Berekening*): a read-only view of the calculation
+   per stage and per person × subphase. These hours cannot be edited here.
+   **Migration** (*Migreren*): see [Phase Planning](#phase-planning).
+6. **Allocation editor** (*Toewijzen*, legacy cards): per person, distribute the remaining
    hours over the card's work-label subphases, or move hours between them.
    Helpers: *Gelijk verdelen*, *Rest naar…*, *Bevestigen* (accept a changed
    estimate), *Wissen* (back to automatic or unallocated). Totals above the
    estimate cannot be saved.
-6. **CSV exporteren:** allocation rows, unallocated rows and capacity rows
+7. **CSV exporteren:** allocation rows, unallocated rows and capacity rows
    (column *Soort record*), with estimate, allocation, capacity and balance,
-   for the current filters.
+   for the current filters. The columns *Bron toewijzing* and
+   *Ontwikkelfase* are at the end. Phase Planning cards have one row per
+   person × stage × subphase.
 
 ### CSV format
 
@@ -311,10 +408,14 @@ Details: [docs/storage-and-security.md](docs/storage-and-security.md).
 No build step. Open the files in a browser:
 
 - **Unit tests:** `tests/index.html`, which covers model, aggregation,
-  allocation, capacity, CSV and storage (against an in-memory Trello mock,
-  including concurrent writes and failures).
-- **UI tests:** `tests/ui.html` drives the card matrix: typing, keyboard
-  navigation, invalid input, saving and conflicts.
+  allocation, Phase Planning (single, 50/50 and 3–5 subphase splits, per
+  person and stage, rounding and totals, overlap, unassigned stages,
+  milestone, label, delivery and order warnings, migration conflicts,
+  backwards-compatible data), capacity, CSV and storage (against an
+  in-memory Trello mock, including concurrent writes and failures).
+- **UI tests:** `tests/ui.html` drives the card matrix (typing, keyboard
+  navigation, invalid input, saving and conflicts), the Phase Planning matrix
+  (select, deselect, clear, persistence, read-only) and the migration dialog.
 - Headless:
 
   ```sh
@@ -324,7 +425,8 @@ No build step. Open the files in a browser:
 
   Look for `RESULT: n/n passed`.
 - **Previews with fictional data** (never contact Trello):
-  - `tests/preview-section.html` (`?card=1..7`)
+  - `tests/preview-section.html` (`?card=1..7`; card 1 has Phase Planning,
+    card 3 a migration conflict)
   - `tests/preview-board.html` (`?tab=overview|planning`)
   - `tests/preview-settings.html`
   - `tests/preview-card-export.html`
@@ -354,8 +456,11 @@ No build step. Open the files in a browser:
   export panel always offers *Kopiëren* as a fallback.
 - **Custom fields** must be of type list or text to be used as the source of
   responsibility or delivery subphase.
-- **Allocations** are per person and subphase, not per development stage (by
-  design for v1.0).
+- **Legacy allocations** are per person and subphase, not per development
+  stage. With a stage filter, the overview's *Toegewezen aan* tile can
+  therefore only count Phase Planning cards, and says so.
+- **Delivery check** works only when *Opleverfase* is a custom field. With
+  work labels as the source, there is no separate delivery value.
 - **Inter** is used when installed on the device. No web fonts are loaded from
   third parties.
 - Disabling the Power-Up on a board may delete its data. Export CSVs first if

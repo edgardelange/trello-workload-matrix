@@ -2,12 +2,15 @@
  * Workload Matrix on the back of a card (card-back-section iframe):
  * people × development stages, estimated remaining person-hours.
  *
- * Deliberately contains no subphases, scheduling or capacity – those live
- * only in the board-level Capacity Planning view.
+ * Below it, the Phase Planning matrix: development stages (and milestones)
+ * × project subphases. Selecting cells only records WHICH subphases a stage
+ * belongs to; the remaining hours are split equally over them by the board
+ * views. No hours, percentages or capacity are entered or stored here.
  */
 (function () {
   'use strict';
   var M = WM.model;
+  var B = WM.board;
   var S = WM.store;
   var U = WM.ui;
   var h = U.h;
@@ -27,10 +30,13 @@
   var IDLE_SAVE = 3500;
   var LEAVE_SAVE = 150;
   var PENDING_MAX_AGE = 30000;
+  var PLAN_SAVE = 1200;   // Phase Planning clicks are batched briefly, then saved
 
   var cardId = (t.getContext() || {}).card;
   var state = {
     config: null, stored: null, card: null, canWrite: false,
+    trello: null,       // { card: {id, labels, customFieldItems}, labels, customFields } – read-only
+
     pending: [], inflight: [], timer: null,
     status: { kind: '', text: '' },
     invalid: {}         // focus-key -> error code
@@ -45,9 +51,11 @@
     U.setSession('pending.' + cardId, ops.length ? { ts: Date.now(), ops: ops } : null);
   }
 
+  function opKey(op) { return [op.k, op.p || '', op.s || '', op.f || ''].join(':'); }
+
   function queue(op) {
     // Replace an earlier unsaved edit of the same cell, keeping the value the user originally saw.
-    var prev = state.pending.filter(function (x) { return x.k === op.k && x.p === op.p && x.s === op.s; })[0];
+    var prev = state.pending.filter(function (x) { return opKey(x) === opKey(op); })[0];
     if (prev) {
       op.o = prev.o;
       state.pending = state.pending.filter(function (x) { return x !== prev; });
@@ -97,10 +105,23 @@
 
   /* ------------------------------------------------------------- loading */
 
+  /* Labels and custom fields of the card, for the Phase Planning label and delivery checks (read-only). */
+  function loadTrelloInfo() {
+    return Promise.all([
+      Promise.resolve(t.card('id', 'name', 'labels', 'customFieldItems')).catch(function () {
+        return Promise.resolve(t.card('id', 'name', 'labels')).catch(function () { return null; });
+      }),
+      Promise.resolve(t.board('labels', 'customFields')).catch(function () { return null; })
+    ]).then(function (r) {
+      return { card: r[0], labels: (r[1] && r[1].labels) || [], customFields: (r[1] && r[1].customFields) || [] };
+    });
+  }
+
   function reload() {
-    return Promise.all([S.loadConfig(t), S.loadCard(t)]).then(function (res) {
+    return Promise.all([S.loadConfig(t), S.loadCard(t), loadTrelloInfo()]).then(function (res) {
       state.config = res[0].config;
       state.stored = res[1];
+      state.trello = res[2];
       i18n.setLanguage(state.config.lang);
       state.card = state.inflight.concat(state.pending).reduce(M.applyOp, state.stored);
       render();
@@ -112,7 +133,7 @@
     U.setSession('pending.' + cardId, null);
     if (!saved || !Array.isArray(saved.ops) || Date.now() - saved.ts > PENDING_MAX_AGE) return;
     if (!state.canWrite) return;
-    saved.ops.forEach(function (op) { if (op && op.k === 'e') queue(op); });
+    saved.ops.forEach(function (op) { if (op && (op.k === 'e' || op.k === 'm')) queue(op); });
     if (state.pending.length) { render(); scheduleFlush(LEAVE_SAVE); }
   }
 
@@ -345,6 +366,134 @@
     return [h('div', { class: 'wm-summary' }, parts)].concat(notes);
   }
 
+  /* ------------------------------------------------------ phase planning */
+
+  function sharePct(share) {
+    var v = Math.round(share * 1000) / 10;
+    return M.formatHours(v, dec()) + '%';
+  }
+
+  /* Name of the Trello work label for a subphase: explicit mapping, else "<prefix> <subphase>". */
+  function workLabelName(cfg, f) {
+    var labels = (state.trello && state.trello.labels) || [];
+    if (f.lb && f.lb.length) {
+      var names = labels.filter(function (l) { return f.lb.indexOf(l.id) >= 0; }).map(function (l) { return l.name; }).filter(Boolean);
+      if (names.length) return names.join(' / ');
+    }
+    return (cfg.lp ? cfg.lp + ' ' : '') + f.n;
+  }
+
+  function planRecord(cfg, card) {
+    var tc = (state.trello && state.trello.card) || { id: cardId, labels: [] };
+    return B.cardRecord(cfg, tc, card, { lists: [], customFields: (state.trello && state.trello.customFields) || [] });
+  }
+
+  function toggleMap(sid, fid) {
+    if (!state.canWrite) return;
+    var cur = M.isMapped(state.card, sid, fid);
+    queue({ k: 'm', s: sid, f: fid, v: !cur, o: cur });
+    render();
+    scheduleFlush(PLAN_SAVE);
+  }
+
+  function clearMap(cfg) {
+    if (!state.canWrite) return;
+    M.planStages(cfg).forEach(function (s) {
+      M.getMap(state.card, s.id).forEach(function (fid) { queue({ k: 'm', s: s.id, f: fid, v: false, o: true }); });
+    });
+    render();
+    scheduleFlush(PLAN_SAVE);
+  }
+
+  function warningText(cfg, w) {
+    function stage(id) { var s = M.byId(cfg.stages, id); return s ? s.n : id; }
+    function phase(id) { var f = M.byId(cfg.phases, id); return f ? f.n : id; }
+    switch (w.k) {
+      case 'noLabel': return tr('pp.warn.noLabel', { label: workLabelName(cfg, M.byId(cfg.phases, w.fid)), phase: phase(w.fid) });
+      case 'labelUnmapped': return tr('pp.warn.labelUnmapped', { label: workLabelName(cfg, M.byId(cfg.phases, w.fid)) });
+      case 'afterDelivery': return tr('pp.warn.afterDelivery', { stage: stage(w.sid), phases: w.fids.map(phase).join(', '), del: phase(w.del) });
+      case 'deliveryUnknown': return tr('pp.warn.deliveryUnknown', { value: w.text });
+      case 'unmapped': return tr('pp.warn.unmapped', { stage: stage(w.sid), hours: U.hours(w.hours) });
+      case 'order': return tr('pp.warn.order', { stage: stage(w.sid), after: stage(w.after) });
+      case 'removedPhase': return tr('pp.warn.removedPhase', { stage: stage(w.sid), phase: phase(w.fid) });
+    }
+    return w.k;
+  }
+
+  function renderPhasePlan(cfg, card) {
+    var fs = M.phases(cfg);
+    var rowsCfg = M.planStages(cfg);
+    var title = h('h3', { class: 'wm-pp-title' }, tr('pp.title'));
+    if (!fs.length || !rowsCfg.length) {
+      return h('section', { class: 'wm-pp', 'aria-label': tr('pp.title') }, [title, h('p', { class: 'wm-empty' }, tr('pp.noPhases'))]);
+    }
+    var rec = planRecord(cfg, card);
+    var chk = B.phaseCheck(cfg, rec);
+    var editable = state.canWrite;
+
+    var head = h('thead', null, h('tr', null, [h('th', { scope: 'col', class: 'wm-col-person' }, tr('pp.stage'))]
+      .concat(fs.map(function (f) {
+        var labelled = rec.phases.indexOf(f.id) >= 0;
+        return h('th', { scope: 'col', class: 'wm-pp-phase', title: workLabelName(cfg, f) + (labelled ? ' ✓' : '') }, f.n);
+      }))
+      .concat([
+        h('th', { scope: 'col', class: 'wm-num-col', title: tr('pp.hoursHelp') }, tr('pp.hours')),
+        h('th', { scope: 'col', class: 'wm-num-col', title: tr('pp.shareHelp') }, tr('pp.share'))
+      ])));
+
+    var body = h('tbody', null, chk.rows.map(function (r) {
+      var s = r.stage;
+      var cells = fs.map(function (f) {
+        var on = r.fids.indexOf(f.id) >= 0;
+        var label = tr(on ? 'pp.cellOn' : 'pp.cellOff', { stage: s.n, phase: f.n });
+        return h('td', { class: 'wm-pp-cell' + (on ? ' wm-pp-on' : '') }, h('button', {
+          type: 'button',
+          class: 'wm-pp-btn',
+          'aria-pressed': on ? 'true' : 'false',
+          'aria-label': label,
+          title: label,
+          disabled: !editable,
+          'data-focus-key': 'pp:' + s.id + ':' + f.id,
+          'data-pp': s.id + ':' + f.id,
+          onclick: function () { toggleMap(s.id, f.id); }
+        }, on ? '✓' : ''));
+      });
+      return h('tr', { class: s.ms ? 'wm-pp-milestone' : '' }, [
+        h('th', { scope: 'row', class: 'wm-person' }, [s.n, s.ms ? h('span', { class: 'wm-tag', title: tr('pp.milestoneHelp') }, tr('pp.milestone')) : null])
+      ].concat(cells).concat([
+        h('td', { class: 'wm-num-cell wm-pp-hours' + (r.hours > 0 && !r.fids.length && chk.any ? ' wm-cell-unalloc' : '') }, s.ms ? '–' : U.hours(r.hours)),
+        h('td', { class: 'wm-num-cell wm-pp-share', 'data-share': s.id }, r.share === null ? '–' : sharePct(r.share))
+      ]));
+    }));
+
+    var parts = [
+      h('div', { class: 'wm-pp-head' }, [
+        title,
+        editable && chk.any ? h('button', { type: 'button', class: 'wm-btn wm-btn-mini', 'data-focus-key': 'pp-clear', title: tr('pp.clearHelp'),
+          onclick: function () { clearMap(cfg); } }, tr('pp.clear')) : null
+      ]),
+      h('div', { class: 'wm-table-wrap' }, h('table', { class: 'wm-table wm-pp-table' }, [head, body]))
+    ];
+
+    if (chk.required.length) {
+      parts.push(h('p', { class: 'wm-pp-labels' }, [h('span', { class: 'wm-help' }, tr('pp.required') + ' ')].concat(chk.required.map(function (r) {
+        var f = M.byId(cfg.phases, r.fid);
+        return h('span', { class: 'wm-chip ' + (r.present ? 'wm-chip-ok' : 'wm-chip-warn'), title: tr(r.present ? 'pp.labelPresent' : 'pp.labelMissing') },
+          (r.present ? '✓ ' : '⚠ ') + workLabelName(cfg, f));
+      }))));
+    }
+    if (chk.source === 'migrate') parts.push(h('p', { class: 'wm-note wm-note-warn' }, '⚠ ' + tr('pp.source.migrate')));
+    else if (chk.source === 'kept') parts.push(h('p', { class: 'wm-note wm-note-info' }, tr('pp.source.kept')));
+    else if (chk.source === 'legacy') parts.push(h('p', { class: 'wm-help' }, tr('pp.source.legacy')));
+    if (chk.warnings.length) {
+      parts.push(h('ul', { class: 'wm-pp-warnings', 'aria-label': tr('pp.warnings') }, chk.warnings.map(function (w) {
+        return h('li', { class: 'wm-pp-warn', 'data-warn': w.k }, '⚠ ' + warningText(cfg, w));
+      })));
+    }
+    parts.push(h('p', { class: 'wm-help wm-hint' }, tr('pp.hint')));
+    return h('section', { class: 'wm-pp', 'aria-label': tr('pp.title') }, parts);
+  }
+
   var renderTimer = null;
   function renderSoon() {
     // Deferred so that focus has already moved to the next cell; rerender keeps it there.
@@ -365,6 +514,7 @@
         parts.push(renderTable(cfg, card, sum));
         parts = parts.concat(renderSummary(cfg, card, sum));
         parts.push(h('p', { class: 'wm-help wm-hint' }, tr('section.hint')));
+        parts.push(renderPhasePlan(cfg, card));
       }
       if (!state.canWrite) parts.push(h('p', { class: 'wm-note' }, tr('status.readOnly')));
       parts.push(h('div', {
